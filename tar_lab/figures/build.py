@@ -60,6 +60,7 @@ from .diagram import render as render_diagram
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 RUNNER = PACKAGE_DIR / "runtime" / "tarlab_runner.py"
+STATS = PACKAGE_DIR / "runtime" / "tarlab_stats.py"
 LOCK = PACKAGE_DIR / "requirements.lock"
 LOCAL_ENV = LOCAL_TOOLS / "figures" / "venv"
 SPEC = Path("figures") / "spec.toml"
@@ -76,6 +77,21 @@ LAYOUT_MARK = "TARLAB-LAYOUT"
 
 
 # --- environment -------------------------------------------------------------------------
+
+
+def run_stats(workspace: Path, spec: Path | None = None, only: list[str] | None = None
+              ) -> int:
+    """``tarlab stats run``: the comparisons in ``analysis/stats.toml``, computed with the
+    figures environment's scipy and statsmodels (:mod:`tar_lab.figures.runtime.tarlab_stats`)."""
+    python = figures_python()
+    if python is None:
+        print("the figures environment is missing; run `tarlab figures setup`",
+              file=sys.stderr)
+        return 127
+    cmd = [str(python), str(STATS), str(spec or Path("analysis/stats.toml"))]
+    cmd += [f"--only={i}" for i in only or []]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    return subprocess.run(cmd, cwd=workspace, env=env, check=False).returncode
 
 
 def figures_python() -> Path | None:

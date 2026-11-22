@@ -331,6 +331,28 @@ def bib_check(paper_dir: Path, tex: str) -> Check:
     return Check("bibliography", status, summary, missing + incomplete)
 
 
+def reference_check(verdicts: list[Any]) -> Check:
+    """Cited entries checked against Crossref, arXiv, OpenAlex, Semantic Scholar and DBLP
+    (:mod:`tar_lab.tools.refcheck`)."""
+    from . import refcheck as rc
+
+    if not verdicts:
+        return Check("references", PASS, "no cited bibliography entries")
+    counts = {st: sum(v.status == st for v in verdicts)
+              for st in (rc.VERIFIED, rc.RETRACTED, rc.MISMATCH, rc.NOT_FOUND,
+                         rc.UNVERIFIABLE, rc.ERROR)}
+    bad = (rc.RETRACTED, rc.MISMATCH, rc.NOT_FOUND)
+    order = {st: i for i, st in enumerate((*bad, rc.ERROR, rc.UNVERIFIABLE, rc.VERIFIED))}
+    details = [f"{v.key}: {v.status}: {v.detail}" + (f" ({'; '.join(v.notes)})"
+                                                    if v.notes else "")
+               for v in sorted(verdicts, key=lambda v: order[v.status])
+               if v.status != rc.VERIFIED or v.notes]
+    status = FAIL if any(counts[b] for b in bad) else \
+        WARN if details else PASS
+    summary = ", ".join(f"{n} {st.replace('_', ' ')}" for st, n in counts.items() if n)
+    return Check("references", status, f"{len(verdicts)} cited entries: {summary}", details)
+
+
 def citation_count_check(cited: int, pages: int | None, minimum: int | None = None) -> Check:
     """A thin bibliography usually means missing related work or baselines. The default bar
     is a rough floor for ML venues: 15 works for papers of 6 pages or more, 8 for shorter
@@ -462,11 +484,13 @@ def check_paper(paper_dir: Path, main: str = "main.tex", page_limit: int | None 
                 anonymous: bool = False, timeout: float = 600,
                 workspace: Path | None = None, arxiv: bool = False,
                 arxiv_out: Path | None = None,
-                min_citations: int | None = None) -> CheckReport:
+                min_citations: int | None = None, verify_refs: bool = False,
+                ref_checker: Any = None) -> CheckReport:
     """``workspace`` (default: the paper's parent) holds ``figures/spec.toml``; when it
     exists, generated figures and tables are checked too. ``arxiv`` builds with arXiv's TeX
     Live, then checks the package of files the build read (:mod:`tar_lab.tools.arxiv`),
-    written to ``arxiv_out`` as ``.tar.gz`` when given."""
+    written to ``arxiv_out`` as ``.tar.gz`` when given. ``verify_refs`` looks every cited
+    entry up in scholarly databases (network; ``ref_checker`` overrides the client)."""
     from ..figures import audit
     from ..figures.build import SPEC, insert_layout_probe, parse_layout
     from . import arxiv as ax
@@ -546,6 +570,10 @@ def check_paper(paper_dir: Path, main: str = "main.tex", page_limit: int | None 
         tex = read_sources(work)
         checks.append(bib_check(work, tex))
         checks.append(citation_count_check(len(set(cite_keys(tex))), pages, min_citations))
+        if verify_refs:
+            from . import refcheck
+
+            checks.append(reference_check(refcheck.verify(work, tex, ref_checker)))
         checks.append(audit.handwritten_table_check(work))
         if (workspace / SPEC).is_file():
             checks.append(audit.artifact_check(workspace, paper_dir))

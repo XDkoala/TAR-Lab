@@ -10,6 +10,7 @@ held up by a missing TeX installation. Optional requirements only warn.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from collections.abc import Callable, Iterable, Mapping
@@ -89,7 +90,14 @@ def _tex() -> str | None:
 def _figures_env() -> str | None:
     from tar_lab.figures.build import figures_python
 
-    return None if figures_python() else "the figures environment is missing"
+    python = figures_python()
+    if python is None:
+        return "the figures environment is missing"
+    probe = subprocess.run([str(python), "-c", "import scipy, statsmodels, matplotlib"],
+                           capture_output=True, timeout=60, check=False,
+                           env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
+    return None if probe.returncode == 0 else (
+        "the figures environment is outdated (scipy, statsmodels or matplotlib missing)")
 
 
 def _arxiv_texlive() -> str | None:

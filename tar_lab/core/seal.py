@@ -9,7 +9,8 @@ Sealing also needs a dry run (``eval/final/dry_run.json``): the protocol run end
 development data, on every split or environment and through the analysis, recorded against
 the exact files being sealed. Bugs in the evaluation itself (a hard-coded constant that only
 fits one environment, an analysis that cannot serialise its output) then surface before the
-held-out data is spent, not after.
+held-out data is spent, not after. It also needs ``eval/final/baselines.toml``, where each
+baseline comes from (:mod:`tar_lab.core.baselines`).
 """
 
 from __future__ import annotations
@@ -53,7 +54,9 @@ def problems(workspace: Path) -> list[str]:
             found.append(f"`{entry}` in `{FROZEN}` is outside the workspace")
         elif not target.exists():
             found.append(f"`{entry}` in `{FROZEN}` does not exist")
-    return found + dry_run_problems(workspace)
+    from .baselines import problems as baseline_problems
+
+    return found + baseline_problems(workspace) + dry_run_problems(workspace)
 
 
 def _dry_run_scope(workspace: Path) -> list[str]:

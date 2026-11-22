@@ -1,6 +1,6 @@
 """Helpers for figure and table scripts run by ``tarlab figures build``.
 
-Scripts run in the dedicated figures environment (matplotlib, numpy, pandas, scipy) and
+Scripts run in the dedicated figures environment (matplotlib, numpy, pandas, scipy, statsmodels) and
 import this module as ``import tarlab_fig as tf``. The build tells each script which artifact
 it makes (id, declared inputs, final width) and where to write; a script may read only its
 declared inputs. Typical figure script::

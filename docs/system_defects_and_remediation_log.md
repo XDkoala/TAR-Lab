@@ -14,6 +14,7 @@ AI-Scientist-v3 二次开发中的系统缺陷与修复记录。建立日期：2
 | FIX-002 | 论文阶段所用镜像缺少 pdftotext | 环境依赖缺项及前置检查缺口 | 已实现按阶段的通用依赖预检（`tar_lab/core/preflight.py`、`tarlab doctor`），有测试 |
 | FIX-003 | 合法 TeX 系统目录之间的链接被拒绝 | 项目源码兼容性缺陷 | 已提交修复（e70c595）并有回归测试，未推送上游 |
 | FIX-004 | 单独续跑 posthoc 时旧任务快照检查失败 | 续跑兼容性问题，根因仍需源码复核 | 已通过联合续跑绕过，未做通用源码修复 |
+| FIX-008 | 统计手写、引用不核对、基线自写 | 流程缺口，改由第三方工具把关 | 已实现 `tarlab stats`、引用核对、基线清单，有测试 |
 
 这些都是值得保留的系统工程问题，但没有证据把它们统称为可被利用的安全漏洞。上述状态来自已经完成的本地运行，不代表其他环境均已验证。
 
@@ -125,6 +126,21 @@ Debian 将 /usr/share/texmf/web2c/texmf.cnf 链接至 /usr/share/texlive/texmf-d
 - **验证**：ruff、mypy 通过，218 个测试全部通过（新增试跑缺失、失败、过期，改动分类，引用数量，设计轮次计数）。`tarlab final check` 在第一版项目 B 的工作区上正确报出缺少试跑记录。
 - **剩余风险**：试跑记录由工程师自己写，平台只核对格式、结果标记和文件哈希，不能证明检查做得充分；引用数量下限是粗略经验值；轮次上限是给主 Agent 的规则，不是硬性限制。
 - **回退**：`git revert` 本次提交。
+
+## FIX-008 统计、引用和基线改由第三方工具把关（2026-11-22）
+
+- **类别**：通用预防，对应 `docs/improvement_plan.md` 的 T1–T3（不是运行中的人工修复）。来源：第一版项目 B 的工作区和两份审稿意见。
+- **现象和原因**：
+  1. 统计全由 agent 手写：`code/` 里 10 个脚本各写一份 Holm 校正、bootstrap 等；封存后的分析因 NaN 崩溃。平台没有提供统计工具，也没有要求用现成的库。
+  2. `tex check` 只检查 bib 条目字段是否齐全，不核对文献是否真实存在、标题和作者是否对得上、是否已撤稿。
+  3. 基线和世界模型都是自写代码，没有比较或引用主要基线；S13 作废也源于自写代码的错误。说明里只要求记录复用代码的来源，不要求优先复用，封存时也不检查。
+- **修改**：
+  1. 图表环境加入 statsmodels（锁文件重新生成，其余版本不变）。新增 `tar_lab/figures/runtime/tarlab_stats.py` 和 `tarlab stats run`：按 `analysis/stats.toml` 计算，scipy 做检验和区间，statsmodels 做多重比较校正，以种子为单位，多个环境时用分层 bootstrap，坏数据直接报错，输出带输入哈希和库版本。原计划用 rliable，但它要求 `arch<8`，而 arch 7.x 和 pandas 3 不兼容（导入即报错），所以用 scipy 的 bootstrap 实现同样的 IQM 与分层 bootstrap。预检会发现缺 statsmodels 的旧环境。分析员和工程师说明要求用它。
+  2. 新增 `tar_lab/tools/refcheck.py`、`tarlab refs check`，并作为 `tex check` 的 `references` 项（默认开启，`--no-verify-refs` 跳过）：Crossref（含 Retraction Watch 撤稿）、OpenAlex（含 `is_retracted`）、arXiv、Semantic Scholar、DBLP。处理了两个实际遇到的情况：Crossref 给撤稿论文标题加 `RETRACTED:` 前缀；OpenAlex 把 arXiv 号归到改名后的期刊版本（DreamerV3），此时再查 arXiv。arXiv API 限流严重（一次 429 等了 88 秒），所以 arXiv 论文先经 OpenAlex 按 DataCite DOI 查；同一来源在一次检查里失败两次后不再请求。本机访问 DBLP API 会被反爬页面拦下，作为可选来源自动跳过。
+  3. 新增 `tar_lab/core/baselines.py`、`tarlab baselines check [--online]`：封存前必须有 `eval/final/baselines.toml`（官方仓库和完整提交号和许可证、库和确切版本和许可证，或自行实现的理由、所依据的工作和一致性复现证据，或 `none` 加理由），`seal.problems` 缺了就拒绝封存。`--online` 到 GitHub 核对仓库、提交和许可证，到 PyPI 核对版本；GitHub 匿名额度用完时（每小时 60 次，本机实测已用完）改用 `git ls-remote` 确认仓库存在，并提示设 `GITHUB_TOKEN`。设计、工程、审稿说明要求基线来自官方实现或通用库。
+- **验证**：ruff、mypy 通过，229 个测试全部通过（新增 11 个）。在第一版项目 B 的真实数据上：`tarlab stats` 用配对 t 检验和 Holm 校正，复现了论文里的 p 值（0.2014、0.219、0.645）和校正后的 p 值（0.6042、0.6042、0.645），完全一致；`tex check` 的 `references` 项把 7 条引用全部核实，用时约 8 秒；`tarlab final check` 正确报出缺少 `baselines.toml`。用一组人造条目实测：撤稿论文、作者错误、编造的标题、只有网址的软件，分别判为撤稿、不一致、查不到、无法核实。
+- **剩余风险**：引用核对只能证明文献存在、标题和作者对得上，不能证明论文引用它的理由正确。数据库没收录的真实文献会被判为“查不到”，需要补 DOI 或 arXiv 号。统计模块只覆盖常见的两组比较，更复杂的设计（如混合效应模型）仍需 agent 自己写，并在审稿时检查。基线清单由工程师填写，“一致性复现”是否充分要靠审稿人判断。
+- **回退**：`git revert` 本次提交，并用旧锁文件重新运行 `tarlab figures setup`。
 
 ## 自动修复能力的建设顺序
 

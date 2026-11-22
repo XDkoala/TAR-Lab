@@ -617,7 +617,26 @@ def build_parser() -> argparse.ArgumentParser:
                            "parent directory)")
     tex_check.add_argument("--arxiv", action="store_true",
                            help="build with arXiv's TeX Live and check the upload package")
+    tex_check.add_argument("--no-verify-refs", action="store_true",
+                           help="skip looking cited entries up in Crossref, arXiv, OpenAlex, "
+                           "Semantic Scholar and DBLP (offline)")
     tex_check.add_argument("--json", action="store_true", help="print JSON")
+    bl = groups.add_parser(
+        "baselines", help="where each baseline comes from (eval/final/baselines.toml)"
+    ).add_subparsers(dest="command", required=True)
+    bl_check = bl.add_parser("check", help="validate the manifest; --online also checks "
+                             "GitHub repositories, commits, licences and PyPI releases")
+    bl_check.add_argument("--workspace", type=Path, default=Path("."))
+    bl_check.add_argument("--online", action="store_true")
+    refs = groups.add_parser(
+        "refs", help="bibliography checks against scholarly databases"
+    ).add_subparsers(dest="command", required=True)
+    refs_check = refs.add_parser("check", help="look every cited entry up (Crossref with "
+                                 "retractions, arXiv, OpenAlex, Semantic Scholar, DBLP); "
+                                 "exit 1 on a retracted, mismatched or unknown entry")
+    refs_check.add_argument("paper_dir", type=Path)
+    refs_check.add_argument("--main", default="main.tex")
+    refs_check.add_argument("--json", action="store_true", help="print JSON")
     tex_arxiv = tex.add_parser("arxiv", help="write the arXiv upload package (.tar.gz) after "
                                "the --arxiv check")
     tex_arxiv.add_argument("paper_dir", type=Path)
@@ -635,7 +654,7 @@ def build_parser() -> argparse.ArgumentParser:
         "figures", help="paper figures and tables generated from data (figures/spec.toml)"
     ).add_subparsers(dest="command", required=True)
     figs.add_parser("setup", help="create the pinned figures environment "
-                    "(matplotlib, numpy, pandas, scipy) with uv")
+                    "(matplotlib, numpy, pandas, scipy, statsmodels) with uv")
     figs_build = figs.add_parser("build", help="run every figure/table script, copy the "
                                  "results into <paper>/generated/, record provenance")
     figs_build.add_argument("--workspace", type=Path, default=Path("."))
@@ -643,6 +662,15 @@ def build_parser() -> argparse.ArgumentParser:
                             help="paper directory (default: <workspace>/paper if present)")
     figs_build.add_argument("--only", action="append", default=None, metavar="ID",
                             help="build only this artifact (repeatable)")
+    stats = groups.add_parser(
+        "stats", help="statistics over results with scipy/statsmodels (analysis/stats.toml)"
+    ).add_subparsers(dest="command", required=True)
+    stats_run = stats.add_parser("run", help="compute every declared comparison and write "
+                                 "results/stats/<id>.json")
+    stats_run.add_argument("--workspace", type=Path, default=Path("."))
+    stats_run.add_argument("--spec", type=Path, default=None,
+                           help="comparison spec (default: analysis/stats.toml)")
+    stats_run.add_argument("--only", action="append", default=None, metavar="ID")
     svc = groups.add_parser("service", help="keep a project running as a systemd user service"
                             ).add_subparsers(dest="command", required=True)
     for name, help_text in (("install", "install, enable and start the service"),
@@ -768,7 +796,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             report = check_paper(args.paper_dir, args.main, args.page_limit, args.anonymous,
                                  workspace=args.workspace, arxiv=args.arxiv,
-                                 min_citations=args.min_citations)
+                                 min_citations=args.min_citations,
+                                 verify_refs=not args.no_verify_refs)
             if args.json:
                 _print_json(report.to_dict())
             else:
@@ -811,6 +840,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         built = figures.build(args.workspace, paper if paper.is_dir() else None, args.only)
         print(built.render())
         return 0 if built.ok else 1
+    if args.group == "baselines":
+        from .core import baselines
+
+        local, remote = baselines.check(args.workspace, args.online)
+        for line in local:
+            print(f"FAIL  {line}")
+        for line in remote:
+            print(f"WARN  {line}")
+        if not local:
+            print("Baseline manifest OK" + ("" if args.online else
+                                            " (add --online to check repositories)"))
+        return 1 if local else 0
+    if args.group == "refs":
+        from .tools import refcheck
+        from .tools.paper_check import read_sources, reference_check
+
+        if not (args.paper_dir / args.main).is_file():
+            print(f"{args.main} not found in {args.paper_dir}", file=sys.stderr)
+            return 2
+        verdicts = refcheck.verify(args.paper_dir, read_sources(args.paper_dir))
+        check = reference_check(verdicts)
+        if args.json:
+            _print_json({"status": check.status, "summary": check.summary,
+                         "entries": [asdict(v) for v in verdicts]})
+        else:
+            print(f"{check.status}  {check.summary}")
+            print("\n".join(f"  {d}" for d in check.details))
+        return 1 if check.status == "FAIL" else 0
+    if args.group == "stats":
+        from .figures.build import run_stats
+
+        return run_stats(args.workspace, args.spec, args.only)
     if args.group == "service":
         return _service_command(args)
     if args.group == "notify-test":

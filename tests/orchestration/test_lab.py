@@ -575,8 +575,10 @@ class TamperingExecutor(FakeExecutor):
 
 
 def passing_dry_run(ws: Path) -> None:
-    from tar_lab.core import seal
+    from tar_lab.core import baselines, seal
 
+    if not (ws / baselines.MANIFEST).is_file():
+        (ws / baselines.MANIFEST).write_text('none = "ablations of one method only"\n')
     (ws / seal.DRY_RUN).write_text(json.dumps({
         "runs": [{"name": "S11 dev", "command": "python eval.py --dev", "ok": True}],
         "analysis": {"command": "python eval.py --analyze", "ok": True}}))
@@ -610,7 +612,8 @@ def test_final_evaluation_is_sealed_checked_and_rerun_only_with_approval(tmp_pat
     [sealed] = lab._events("eval.sealed")
     assert set(sealed.payload["files"]) == {"code/model.py", "eval/final/eval.py",
                                             "eval/final/frozen.txt", "eval/final/protocol.md",
-                                            "eval/final/dry_run.json"}
+                                            "eval/final/dry_run.json",
+                                            "eval/final/baselines.toml"}
     oid = sealed.order_id
     assert oid is not None and lab.ledger.orders()[oid].order.params == {"final_eval": True}
     [check] = lab._events("eval.verified")
