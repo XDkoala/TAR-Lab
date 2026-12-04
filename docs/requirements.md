@@ -172,7 +172,7 @@ TAR-Lab（Trusted Autonomous Research Lab）是一个开源的自动科研平台
 
 ## 15. 云端运行
 
-状态：已确认要做（2026-12-04），优先级高于第一版剩余验收以外的其他改进。P0（C1–C5）已完成（2026-12-04），P0 验收由 `tests/orchestration/test_projects.py` 用本地假服务覆盖；C7 已完成（2026-12-04，`test_state_stays_in_the_given_directories`，用法见 README“状态放在哪里”）；用真实的 OpenAI 模型（Responses 接口）跑通过主 Agent 立项提问和两张小工单（工程、文献检索），为其他兼容服务的差异做了适配（`json_strict`、`json_mode` 自动降级、`replay_reasoning`、`extra_body`），新服务用 `tarlab api smoke` 验证。
+状态：已确认要做（2026-12-04），优先级高于第一版剩余验收以外的其他改进。P0（C1–C5）已完成（2026-12-04），P0 验收由 `tests/orchestration/test_projects.py` 用本地假服务覆盖；C6 已完成（2026-12-04，`tests/test_preflight.py`；GPU 只写进机器说明，不单独拦截工单，等 C11 加上算力申请再细化）；C7 已完成（2026-12-04，`test_state_stays_in_the_given_directories`，用法见 README“状态放在哪里”）；用真实的 OpenAI 模型（Responses 接口）跑通过主 Agent 立项提问和两张小工单（工程、文献检索），为其他兼容服务的差异做了适配（`json_strict`、`json_mode` 自动降级、`replay_reasoning`、`extra_body`），新服务用 `tarlab api smoke` 验证。
 
 ### 背景
 

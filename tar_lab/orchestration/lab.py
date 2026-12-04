@@ -158,6 +158,7 @@ class Lab:
     venue_facts: Callable[[str, datetime], dict[str, Any]] | None = None
     _workers: dict[str, threading.Thread] = field(default_factory=dict, init=False, repr=False)
     _recovered: bool = field(default=False, init=False, repr=False)
+    _findings: list[preflight.Finding] | None = field(default=None, init=False, repr=False)
 
     @property
     def ledger(self) -> Ledger:
@@ -268,6 +269,8 @@ class Lab:
         charter draft); returns the new state. Blocks for the model call."""
         view = self.intake()
         pi_dir = self.kernel.project.root / "pi"
+        if self.check_requirements and view.state in ("asking", "drafting"):
+            self._capabilities()
         if view.state == "asking":
             brief = self._venue_brief(view.idea)
             (questions, usage), model = self._call_main(
@@ -827,8 +830,9 @@ class Lab:
                 self._submit_engine(oid, o, minutes)
             elif kind == "final_eval":
                 self._submit_final_eval(oid, o, minutes, charter)
-            elif (missing := self._missing_tools(o["role"])):
-                self._reject(oid, f"the {o['role']} stage cannot run on this machine: "
+            elif (missing := self._missing_tools(preflight.stages(o))):
+                stage = " and ".join(sorted(preflight.stages(o)))
+                self._reject(oid, f"the {stage} stage cannot run on this machine: "
                                   + "; ".join(missing))
             else:
                 self.kernel.submit(self._work_order(oid, o, minutes))
@@ -864,15 +868,28 @@ class Lab:
         missing, before any stage needs it."""
         if not self.check_requirements:
             return
-        findings = preflight.run(self._requirements())
-        self.ledger.append("lab.preflight", None, {"findings": [f.line() for f in findings]})
+        findings = self._capabilities()
+        note = preflight.capabilities(findings)
+        self.ledger.append("lab.preflight", None, {"findings": [f.line() for f in findings],
+                                                   "unavailable": note})
         problems = [f.line() for f in findings if not f.ok]
         if problems:
             self._notify(pick(charter.chat_language, f"运行环境缺少工具：{charter.title}",
                               f"Missing tools: {charter.title}"),
                          "\n".join(problems))
 
-    def _missing_tools(self, role: str) -> list[str]:
+    def _capabilities(self) -> list[preflight.Finding]:
+        """Check every requirement once per process and tell the main agents which stages
+        this machine cannot run (a restart re-checks, so restored tools reopen them)."""
+        if self._findings is None:
+            self._findings = preflight.run(self._requirements())
+            note = preflight.capabilities(self._findings)
+            for agent in filter(None, (self.agent, self.dispatcher)):
+                base = agent.machine.split("\n\nStages this machine cannot run now", 1)[0]
+                agent.machine = f"{base}\n\n{note}" if note else base
+        return self._findings
+
+    def _missing_tools(self, role: str | frozenset[str]) -> list[str]:
         if not self.check_requirements:
             return []
         return [f.line() for f in preflight.blocking(preflight.run(self._requirements(), role))]

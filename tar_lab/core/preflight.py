@@ -6,6 +6,12 @@ need it; the lab checks a role's requirements when it dispatches an order for th
 rejects the order with the tool, the stage and the fix instead of letting it fail midway.
 Requirements of other stages never block an order, so a project without a paper stage is not
 held up by a missing TeX installation. Optional requirements only warn.
+
+The paper toolchain belongs to the ``paper`` stage, not to roles: a writer or reviewer order
+needs it only when it produces or reviews the paper (deliverables under ``paper/``, ``.tex``,
+``.pdf`` or ``.bib`` files, or a final review). A topic review or a Markdown report runs
+without TeX (requirements §15 C6). :func:`capabilities` tells the main agent which stages
+this machine cannot run, so it plans around them instead of having orders rejected.
 """
 
 from __future__ import annotations
@@ -16,8 +22,10 @@ import subprocess
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 
-PAPER_ROLES = frozenset({"writer", "reviewer"})
-FIGURE_ROLES = frozenset({"analyst", "writer", "reviewer"})
+PAPER = "paper"
+PAPER_ROLES = frozenset({PAPER})
+FIGURE_ROLES = frozenset({"analyst", PAPER})
+PAPER_SUFFIXES = (".tex", ".pdf", ".bib")
 ALL_ROLES = frozenset({"researcher", "designer", "engineer", "analyst", "writer", "reviewer"})
 
 
@@ -160,7 +168,7 @@ def requirements(executors: Iterable[str] = ("codex",),
           for tool in ("pdftotext", "pdffonts", "pdfinfo", "pdfimages", "pdftoppm")),
         Requirement("figures environment", FIGURE_ROLES, _figures_env,
                     "run `tarlab figures setup`"),
-        Requirement("Graphviz dot", frozenset({"writer"}), _which("dot"),
+        Requirement("Graphviz dot", PAPER_ROLES, _which("dot"),
                     "install graphviz, or draw diagrams in TikZ (.tex)", optional=True),
         Requirement("arXiv TeX Live 2025", PAPER_ROLES, _arxiv_texlive,
                     "install it into ../.tools/texlive-arxiv (README); needed only for "
@@ -169,10 +177,43 @@ def requirements(executors: Iterable[str] = ("codex",),
     return reqs
 
 
-def run(reqs: Iterable[Requirement], role: str | None = None) -> list[Finding]:
-    """Check ``reqs`` (only those ``role`` needs, when given)."""
-    return [Finding(r, r.check()) for r in reqs if role is None or role in r.roles]
+def stages(order: Mapping[str, object]) -> frozenset[str]:
+    """The stages a planned order belongs to: its role, plus ``paper`` when it builds or
+    reviews the paper."""
+    role = str(order.get("role", ""))
+    raw = order.get("deliverables")
+    deliverables = [str(d) for d in raw] if isinstance(raw, list) else []
+    paper = order.get("review") == "final" or any(
+        d.startswith("paper/") or d.endswith(PAPER_SUFFIXES) for d in deliverables)
+    return frozenset({role, PAPER} if paper else {role})
+
+
+def run(reqs: Iterable[Requirement], role: str | Iterable[str] | None = None) -> list[Finding]:
+    """Check ``reqs`` (only those the given role or stages need, when given)."""
+    wanted = None if role is None else frozenset({role} if isinstance(role, str) else role)
+    return [Finding(r, r.check()) for r in reqs if wanted is None or wanted & r.roles]
 
 
 def blocking(findings: Iterable[Finding]) -> list[Finding]:
     return [f for f in findings if not f.ok and not f.requirement.optional]
+
+
+STAGE_NOTES = {
+    PAPER: "no LaTeX paper (paper/, .tex, .pdf, final review); write results up as a Markdown "
+           "report under reports/ instead, and review that",
+    "analyst": "no analyst orders (figures and statistics); keep analysis inside engineer orders "
+               "and report numbers in tables",
+}
+
+
+def capabilities(findings: Iterable[Finding]) -> str:
+    """For the main agent: the stages this machine cannot run now, and why."""
+    missing: dict[str, list[str]] = {}
+    for f in blocking(findings):
+        for stage in sorted(f.requirement.roles & set(STAGE_NOTES)):
+            missing.setdefault(stage, []).append(f.requirement.name)
+    if not missing:
+        return ""
+    lines = [f"- {STAGE_NOTES[s]} (missing: {', '.join(n)})" for s, n in missing.items()]
+    return ("Stages this machine cannot run now (orders for them are rejected; this is "
+            "re-checked whenever the project starts):\n" + "\n".join(lines))

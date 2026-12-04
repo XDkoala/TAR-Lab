@@ -37,7 +37,8 @@ def test_run_filters_by_role_and_optional_never_blocks() -> None:
 def test_lab_rejects_a_stage_whose_tools_are_missing(tmp_path: Path,
                                                      monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TARLAB_FIGURES_PYTHON", str(tmp_path / "missing-python"))
-    model = FakeModel([decision([order("writer"), order("engineer")]), decision(),
+    writer = {**order("writer"), "deliverables": ["paper/main.pdf"]}
+    model = FakeModel([decision([writer, order("engineer")]), decision(),
                        decision()])
     lab, sent = make_lab(tmp_path, model, [WorkResult("done", "ok", session_id="s")])
     lab.check_requirements = True
@@ -51,3 +52,38 @@ def test_lab_rejects_a_stage_whose_tools_are_missing(tmp_path: Path,
     assert any("MISSING figures environment" in line for line in report.payload["findings"])
     assert any(s.startswith("运行环境缺少工具") for s in sent)
     assert fb.figures_python() is None
+
+
+def test_stages_follow_what_the_order_produces() -> None:
+    assert preflight.stages(order("reviewer")) == {"reviewer"}
+    assert preflight.stages({**order("reviewer"), "review": "topic"}) == {"reviewer"}
+    assert preflight.stages({**order("reviewer"), "review": "final"}) == {"reviewer", "paper"}
+    assert preflight.stages({**order("writer"), "deliverables": ["paper/main.tex"]}) == \
+        {"writer", "paper"}
+    assert preflight.stages({**order("writer"), "deliverables": ["refs.bib"]}) == \
+        {"writer", "paper"}
+
+
+def test_without_tex_topic_review_runs_paper_is_rejected_and_agent_is_told(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(preflight, "_tex", lambda: "TeX Live not found")
+    monkeypatch.setattr(preflight, "_figures_env", lambda: None)
+    monkeypatch.setattr(preflight, "_which", lambda tool: lambda: None)
+    topic = {**order("reviewer"), "review": "topic", "deliverables": ["reports/topic_review.md"]}
+    paper = {**order("writer"), "deliverables": ["paper/main.pdf"]}
+    model = FakeModel([decision([topic, paper]), decision(), decision()])
+    lab, _ = make_lab(tmp_path, model, [WorkResult("done", "ok", session_id="s")])
+    lab.check_requirements = True
+    lab.step()
+    [rejected] = lab._events("lab.order_rejected")
+    assert (rejected.order_id or "").endswith("writer")
+    assert "paper and writer stage" in rejected.payload["reason"]
+    assert any(o.endswith("reviewer") for o in lab.ledger.orders())
+    assert "Markdown report" in lab.agent.machine and "TeX Live" in lab.agent.machine
+    [report] = lab._events("lab.preflight")
+    assert "no LaTeX paper" in report.payload["unavailable"]
+    # A restarted process with TeX back: the note is gone.
+    monkeypatch.setattr(preflight, "_tex", lambda: None)
+    lab._findings = None
+    lab._capabilities()
+    assert "cannot run" not in lab.agent.machine
