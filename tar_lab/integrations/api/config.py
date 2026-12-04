@@ -13,7 +13,7 @@ environment variable (``key_env``) or a ``0600`` file (``key_file``) that holds 
     [profiles.strong]
     base_url = "https://api.deepseek.com/v1"
     model = "deepseek-reasoner"
-    key_env = "DEEPSEEK_API_KEY"
+    key_env = "DEEPSEEK_API_KEY"   # or key_file = "~/keys/deepseek" (the key, or a dotenv file)
     price = { input = 4.0, cached_input = 1.0, output = 16.0, currency = "CNY" }  # per 1M tokens
     json_mode = "json_object"   # "json_schema" | "json_object" | "none"
 
@@ -78,22 +78,30 @@ class Profile:
         return f"api:{self.name}"
 
     def api_key(self) -> str:
-        if self.key_env:
-            key = os.environ.get(self.key_env, "").strip()
-            if not key:
+        """``$key_env`` if set, else ``key_file``: either just the key, or a dotenv file
+        (``KEY=VALUE`` lines) holding ``key_env``."""
+        if self.key_env and (key := os.environ.get(self.key_env, "").strip()):
+            return key
+        if not self.key_file:
+            if self.key_env:
                 raise ApiConfigError(f"profile {self.name}: ${self.key_env} is not set")
-            return key
-        if self.key_file:
-            path = Path(self.key_file).expanduser()
-            try:
-                key = path.read_text(encoding="utf-8").strip()
-            except OSError as exc:
-                raise ApiConfigError(f"profile {self.name}: cannot read key_file {path}: "
-                                     f"{exc.strerror}") from exc
+            raise ApiConfigError(f"profile {self.name}: set key_env or key_file")
+        path = Path(self.key_file).expanduser()
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ApiConfigError(f"profile {self.name}: cannot read key_file {path}: "
+                                 f"{exc.strerror}") from exc
+        entries = _dotenv(text)
+        if entries:
+            key = entries.get(self.key_env, "") if self.key_env else ""
             if not key:
-                raise ApiConfigError(f"profile {self.name}: key_file {path} is empty")
+                raise ApiConfigError(f"profile {self.name}: {path} has no "
+                                     f"{self.key_env or 'key_env'} entry")
             return key
-        raise ApiConfigError(f"profile {self.name}: set key_env or key_file")
+        if not text:
+            raise ApiConfigError(f"profile {self.name}: key_file {path} is empty")
+        return text
 
     def problem(self) -> str | None:
         """Why this profile cannot run now (configuration or a missing key), else None."""
@@ -198,6 +206,21 @@ def _profile(name: str, raw: dict[str, Any], rates: dict[str, float]) -> Profile
         max_steps=int(raw.get("max_steps", 300)),
         extra_body=dict(raw.get("extra_body") or {}),
         error=f"profile {name}: {'; '.join(errors)}" if errors else None)
+
+
+def _dotenv(text: str) -> dict[str, str]:
+    """``KEY=VALUE`` lines (``#`` comments, optional ``export`` and quotes); empty when the
+    text is not in that format."""
+    entries = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, sep, value = line.removeprefix("export ").partition("=")
+        if not sep or not name.strip().isidentifier():
+            return {}
+        entries[name.strip()] = value.strip().strip("\"'")
+    return entries
 
 
 def config_path() -> Path:

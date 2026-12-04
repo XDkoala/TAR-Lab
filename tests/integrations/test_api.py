@@ -227,3 +227,18 @@ def test_registry_moves_everything_to_api_without_cli_agents(
     assert registry.dispatcher_executor(found, "api") is None
     monkeypatch.setenv("TARLAB_MAIN", "api:main")
     assert registry.main_executor(found) == "api:main"
+
+
+def test_key_from_dotenv_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tar_lab.integrations.api import Profile
+
+    monkeypatch.delenv("FAKE_API_KEY")
+    env = tmp_path / ".env"
+    env.write_text(f"# local\nOTHER=x\nexport FAKE_API_KEY=\"{KEY}\"\n")
+    profile = Profile("p", "u", "m", key_env="FAKE_API_KEY", key_file=str(env))
+    assert profile.api_key() == KEY
+    monkeypatch.setenv("FAKE_API_KEY", "from-env")
+    assert profile.api_key() == "from-env"  # the environment wins
+    raw = tmp_path / "key"
+    raw.write_text(KEY + "\n")
+    assert Profile("p", "u", "m", key_file=str(raw)).api_key() == KEY
