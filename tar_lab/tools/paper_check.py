@@ -225,6 +225,27 @@ def page_check(pages: int | None, limit: int | None, pdf_text: str | None) -> Ch
     return Check("pages", status, f"{pages} page(s), limit {limit} (references counted)", note)
 
 
+def content_page_check(pages: int | None, limit: int, pdf_text: str | None) -> Check:
+    """Main-text limit with references excluded: the References heading must start no
+    later than page ``limit + 1`` (on that page it must be at the top, which is checked by
+    eye)."""
+    if pages is None:
+        return Check("pages", SKIP, "pdfinfo not available or failed")
+    refs = references_page(pdf_text) if pdf_text else None
+    if refs is None:
+        status = PASS if pages <= limit else WARN
+        return Check("pages", status, f"{pages} page(s), main-text limit {limit}; no "
+                     "References heading found, so the main text could not be measured")
+    if refs <= limit:
+        return Check("pages", PASS, f"main text ends by page {refs} of {pages}, limit {limit} "
+                     "plus references")
+    if refs == limit + 1:
+        return Check("pages", WARN, f"References start on page {refs}, limit {limit}: page "
+                     f"{refs} must hold no main text above the heading (check by eye)")
+    return Check("pages", FAIL, f"References start on page {refs}: the main text runs past "
+                 f"the {limit}-page limit")
+
+
 # --- sources -----------------------------------------------------------------------------
 
 
@@ -485,12 +506,14 @@ def check_paper(paper_dir: Path, main: str = "main.tex", page_limit: int | None 
                 workspace: Path | None = None, arxiv: bool = False,
                 arxiv_out: Path | None = None,
                 min_citations: int | None = None, verify_refs: bool = False,
-                ref_checker: Any = None) -> CheckReport:
+                ref_checker: Any = None, venue: str | None = None) -> CheckReport:
     """``workspace`` (default: the paper's parent) holds ``figures/spec.toml``; when it
     exists, generated figures and tables are checked too. ``arxiv`` builds with arXiv's TeX
     Live, then checks the package of files the build read (:mod:`tar_lab.tools.arxiv`),
     written to ``arxiv_out`` as ``.tar.gz`` when given. ``verify_refs`` looks every cited
-    entry up in scholarly databases (network; ``ref_checker`` overrides the client)."""
+    entry up in scholarly databases (network; ``ref_checker`` overrides the client).
+    ``venue`` takes the page limit (with or without references) and anonymity from
+    ``templates/venues/index.toml``; explicit ``page_limit``/``anonymous`` still apply."""
     from ..figures import audit
     from ..figures.build import SPEC, insert_layout_probe, parse_layout
     from . import arxiv as ax
@@ -505,6 +528,29 @@ def check_paper(paper_dir: Path, main: str = "main.tex", page_limit: int | None 
         copy_sources(paper_dir, work, main)
         insert_layout_probe(work / main)
         checks: list[Check] = []
+        content_limit = None
+        if venue:
+            from .venues import local_venue
+
+            entry = local_venue(venue)
+            if entry is None:
+                checks.append(Check("venue", WARN, f"{venue!r} is not in "
+                                    "templates/venues/index.toml; give --page-limit and "
+                                    "--anonymous yourself"))
+            else:
+                limit = entry.get("pages")
+                if limit and page_limit is None:
+                    if entry.get("pages_include_refs"):
+                        page_limit = limit
+                    else:
+                        content_limit = limit
+                anonymous = anonymous or bool(entry.get("double_blind"))
+                checks.append(Check("venue", PASS, f"{entry['name']}: "
+                                    + (f"{limit} pages "
+                                       f"{'including' if entry.get('pages_include_refs') else 'plus'}"
+                                       " references" if limit else "no page limit recorded")
+                                    + ("; double-blind" if entry.get("double_blind") else ""),
+                                    [entry["note"]] if entry.get("note") else []))
         texlive_bin = None
         if arxiv:
             texlive_bin = ax.find_arxiv_texlive_bin()
@@ -565,7 +611,9 @@ def check_paper(paper_dir: Path, main: str = "main.tex", page_limit: int | None 
                           else Check("fonts", SKIP, "pdffonts not available or failed"))
             info = _run(["pdfinfo", str(pdf)])
             pages = parse_pdfinfo_pages(info) if info else None
-            checks.append(page_check(pages, page_limit, pdf_text))
+            checks.append(content_page_check(pages, content_limit, pdf_text)
+                          if content_limit is not None
+                          else page_check(pages, page_limit, pdf_text))
             checks.append(audit.resolution_check(_run(["pdfimages", "-list", str(pdf)])))
         tex = read_sources(work)
         checks.append(bib_check(work, tex))

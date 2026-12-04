@@ -1,0 +1,236 @@
+# Machine-readable summary of README.md / <venue>/<year>/SOURCE.md, read by `tarlab venue`.
+# CCF ranks: CCF 7th edition (2026), announced 2026-03-31; "none" = not in the list,
+# "n/a" = a generic publisher template. `pages` is the main-paper limit; `pages_include_refs`
+# says whether references count. `ccfddl` is the conference title in ccfddl/ccf-deadlines,
+# `paperlists` the folder in papercopilot/paperlists (OpenReview scores), if any.
+# Keep in step with README.md and the SOURCE.md files (their text is authoritative).
+
+[[venue]]
+key = "neurips"
+name = "NeurIPS"
+kind = "conference"
+field = "ML"
+ccf = "A"
+template = "neurips/2026"
+pages = 9
+pages_include_refs = false
+double_blind = true
+ccfddl = "NeurIPS"
+paperlists = "nips"
+
+[[venue]]
+key = "icml"
+name = "ICML"
+kind = "conference"
+field = "ML"
+ccf = "A"
+template = "icml/2027"
+pages = 8
+pages_include_refs = false
+double_blind = true
+ccfddl = "ICML"
+paperlists = "icml"
+
+[[venue]]
+key = "iclr"
+name = "ICLR"
+kind = "conference"
+field = "ML"
+ccf = "A"
+template = "iclr/2027"
+pages = 9
+pages_include_refs = false
+double_blind = true
+ccfddl = "ICLR"
+paperlists = "iclr"
+
+[[venue]]
+key = "aaai"
+name = "AAAI"
+kind = "conference"
+field = "AI/ML"
+ccf = "A"
+template = "aaai/2027"
+pages = 7
+pages_include_refs = false
+note = "7 content pages + 2 pages of references only"
+double_blind = true
+ccfddl = "AAAI"
+paperlists = "aaai"
+
+[[venue]]
+key = "ijcai"
+name = "IJCAI"
+kind = "conference"
+field = "AI"
+ccf = "B"
+template = "ijcai/2027"
+pages = 7
+pages_include_refs = false
+note = "7 pages + 2 pages of references"
+double_blind = true
+ccfddl = "IJCAI"
+paperlists = "ijcai"
+
+[[venue]]
+key = "cvpr"
+name = "CVPR"
+kind = "conference"
+field = "CV"
+ccf = "A"
+template = "cvpr/2027"
+pages = 8
+pages_include_refs = false
+double_blind = true
+ccfddl = "CVPR"
+paperlists = "cvpr"
+
+[[venue]]
+key = "iccv"
+name = "ICCV"
+kind = "conference"
+field = "CV"
+ccf = "A"
+template = "iccv/2025"
+pages = 8
+pages_include_refs = false
+double_blind = true
+ccfddl = "ICCV"
+paperlists = "iccv"
+
+[[venue]]
+key = "eccv"
+name = "ECCV"
+kind = "conference"
+field = "CV"
+ccf = "B"
+template = "eccv/2026"
+pages = 14
+pages_include_refs = false
+double_blind = true
+ccfddl = "ECCV"
+paperlists = "eccv"
+
+[[venue]]
+key = "corl"
+name = "CoRL"
+kind = "conference"
+field = "Robot learning"
+ccf = "none"
+template = "corl/2026"
+pages = 8
+pages_include_refs = false
+double_blind = true
+ccfddl = "CoRL"
+paperlists = "corl"
+
+[[venue]]
+key = "rss"
+name = "RSS"
+kind = "conference"
+field = "Robotics"
+ccf = "none"
+template = "rss/2027"
+pages = 8
+pages_include_refs = false
+note = "Stage 1: 6 pages (5 + 1 of references); Stage 2: 8 pages + references"
+double_blind = true
+ccfddl = "RSS"
+paperlists = "rss"
+
+[[venue]]
+key = "icra"
+name = "ICRA"
+kind = "conference"
+field = "Robotics"
+ccf = "B"
+template = "icra/2027"
+pages = 8
+pages_include_refs = true
+double_blind = true
+ccfddl = "ICRA"
+paperlists = "icra"
+
+[[venue]]
+key = "iros"
+name = "IROS"
+kind = "conference"
+field = "Robotics"
+ccf = "C"
+template = "iros/2026"
+pages = 8
+pages_include_refs = true
+double_blind = true
+ccfddl = "IROS"
+paperlists = "iros"
+
+[[venue]]
+key = "acm-mm"
+name = "ACM MM"
+kind = "conference"
+field = "Multimedia"
+ccf = "A"
+template = "acm-mm/2026"
+pages = 8
+pages_include_refs = false
+note = "8 pages + 2 pages of references"
+double_blind = true
+ccfddl = "ACM MM"
+paperlists = "acmmm"
+
+[[venue]]
+key = "ral"
+name = "RA-L"
+kind = "journal"
+field = "Robotics"
+ccf = "none"
+template = "ral/2026"
+pages = 6
+pages_include_refs = true
+note = "6 pages + up to 2 paid (8 max), all inclusive"
+double_blind = true
+
+[[venue]]
+key = "tpami"
+name = "TPAMI"
+kind = "journal"
+field = "CV/ML"
+ccf = "A"
+template = "tpami/2026"
+pages = 12
+pages_include_refs = true
+note = "12 pages (18 with over-length charges)"
+double_blind = false
+
+[[venue]]
+key = "tnnls"
+name = "TNNLS"
+kind = "journal"
+field = "ML"
+ccf = "B"
+template = "tnnls/2026"
+pages = 10
+pages_include_refs = true
+note = "10 pages free, 15 max with charges"
+double_blind = false
+
+[[venue]]
+key = "tro"
+name = "T-RO"
+aliases = ["TRO", "IEEE Transactions on Robotics"]
+kind = "journal"
+field = "Robotics"
+ccf = "B"
+template = "tro/2026"
+pages = 12
+pages_include_refs = true
+double_blind = true
+
+[[venue]]
+key = "ijcv"
+name = "IJCV"
+kind = "journal"
+field = "CV"
+ccf = "A"
+template = "ijcv/2024"
+double_blind = false

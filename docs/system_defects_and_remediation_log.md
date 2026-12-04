@@ -142,6 +142,22 @@ Debian 将 /usr/share/texmf/web2c/texmf.cnf 链接至 /usr/share/texlive/texmf-d
 - **剩余风险**：引用核对只能证明文献存在、标题和作者对得上，不能证明论文引用它的理由正确。数据库没收录的真实文献会被判为“查不到”，需要补 DOI 或 arXiv 号。统计模块只覆盖常见的两组比较，更复杂的设计（如混合效应模型）仍需 agent 自己写，并在审稿时检查。基线清单由工程师填写，“一致性复现”是否充分要靠审稿人判断。
 - **回退**：`git revert` 本次提交，并用旧锁文件重新运行 `tarlab figures setup`。
 
+## FIX-009 投稿场所、审稿校准改用公开数据，云 GPU 接口（2026-12-04）
+
+- **类别**：通用预防，对应 `docs/improvement_plan.md` 的 T4–T6（不是运行中的人工修复）。
+- **现象和原因**：
+  1. 用户说“达到 CCF B”时，主 Agent 只能凭记忆说哪些会议算 CCF B、什么时候截稿。平台有 `templates/venues/README.md` 的表格，但只给人看，agent 拿不到截稿日期。`tex check` 的页数上限只能手填，而且只按含参考文献的总页数算，不适用于“正文 9 页 + 参考文献”的会议。
+  2. 两位审稿人给项目 B 打了 5 分和 6 分，用的是笼统的 1–10 分，没有会议的真实刻度作参照（ICLR 2026 实际用的是 0、2、4、6、8、10）。
+  3. 本机 8 GB 显存只够 workshop 规模，但平台没有任何租用算力的接口和花费规则。
+- **修改**：
+  1. 新增 `tar_lab/tools/datacache.py`：公开数据下载一次，缓存在 `~/.cache/tar-lab/data/`，记下来源 URL、SHA-256 和下载时间；刷新失败时用旧副本并标明过期。
+  2. 新增 `tar_lab/tools/venues.py`、`templates/venues/index.toml`、`tarlab venue list/show`：合并 ccfddl 的截稿数据（转成 UTC，AoE 即 UTC-12）和本地模板索引，CCF 等级两边不一致时以本地（第 7 版目录）为准并提示（ccfddl 把 IJCAI 记为 A 的情况已在测试中覆盖）。立项时主 Agent 拿到“未来一年 CCF A/B 人工智能方向的截稿列表”（`venue.brief`），立项书写好后平台查一次目标会议并记进账本（`venue.facts`），出现在主 Agent 每次决策的项目状态里，并给出项目自己的截止时间；目标会议改了会重查；查询失败只记录不中断。指定的年份已过截稿时给出提醒，workshop 会提醒等级只适用于主会。主 Agent 说明要求截稿和等级只用这些数据。`tex check --venue` 按索引套用页数（新增“正文页数”检查：参考文献标题必须在第 N+1 页或之前出现，正好在第 N+1 页时提醒人工确认）和匿名检查。写作者和审稿人说明已更新。新增依赖 PyYAML 6.0.4（解析 ccfddl 的 YAML）。
+  3. 新增 `tar_lab/tools/calibration.py`、`tarlab review calibrate`：OpenReview API 对匿名请求一律返回 `ChallengeRequiredError`（本机实测，搜索接口除外），所以分数改用 Paper Copilot 的 paperlists（OpenReview 的公开记录，大文件走 Git LFS，先试 LFS 地址，再试 raw 地址，识别 LFS 指针）。输出打分刻度、录用率、各平均分段的录用率、最相似的投稿（标题、关键词、摘要的 TF-IDF）及其分数和结果；拒稿公开得少（如 NeurIPS）时提示录用率偏高。配了 `OPENREVIEW_USERNAME`/`OPENREVIEW_PASSWORD` 时登录后取最相似 5 篇的审稿正文、元审稿和决定。审稿人说明要求终审先校准，用会议自己的刻度打分，并说明最接近哪些投稿、这个分数对应的录用率。
+  4. 新增 `tar_lab/core/compute.py`：提供方接口（报价、启动、状态、终止）、本机提供方、`compute.toml` 规则（默认不启用、单项目上限 0、单次最长 4 小时、每次都要审批）、`authorize`（最坏花费 = 单价 × 时长上限，必须同时在项目剩余预算和单项目上限之内）、账本事件 `compute.lease_started/ended`、`compute_spend`（未结束的租用按小时累计，不超过时长上限）和 `open_leases`。`project_spend` 已把租用花费算进项目花费。`tarlab compute status/quote`。
+- **验证**：ruff、mypy 通过，251 个测试全部通过（新增 22 个）。真实数据：ccfddl 388 个会议，`venue show IJCAI 2027` 给出 CCF B、2027-01-12 截稿和本地模板；在第一版项目 B 的论文上 `tex check --venue ICLR` 判定“正文到第 9 页，限 9 页另加参考文献”并自动做了匿名检查；`review calibrate --venue "ICLR 2027 workshop"` 用 ICLR 2026 的 19814 篇投稿（刻度 0–10 偶数，录用率 39.1%，平均分 5–5.5 段录用 57%），找到的相似投稿包括 Sparse Imagination、PO-Dreamer 等世界模型规划论文，用时约 9 秒。用 Devin 当主 Agent 实测立项提问（“帮我完成一篇世界模型的论文，要求达到 CCF B”）：它给出的目标会议选项是 IJCAI 2027（2027-01-12 截稿，7 页 + 2 页参考文献）和 ECAI 2027（2027-04-15），都和 ccfddl 数据一致。
+- **剩余风险**：ccfddl 由社区维护，可能有错或滞后，只覆盖会议；期刊只覆盖模板索引里的几种。索引里的页数和匿名规则要和 `SOURCE.md` 同步维护。Paper Copilot 的数据没有声明许可证，只在运行时下载、不随仓库分发；各会议公开的字段不同。OpenReview 登录取审稿正文的代码只用模拟响应测过，没有账号实测。TF-IDF 相似度比较粗，会混进只是用词相近的论文。云 GPU 只有接口：没有服务商适配器，工单也还不能申请算力，`machine.describe` 仍告诉 agent 只有本机。
+- **回退**：`git revert` 本次提交；`~/.cache/tar-lab/data/` 可以直接删除。
+
 ## 自动修复能力的建设顺序
 
 1. 先让错误可复现、可分类，并有明确的输入输出约定。

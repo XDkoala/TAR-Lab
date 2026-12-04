@@ -10,7 +10,7 @@ import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -254,7 +254,20 @@ def _lab(root: Path) -> Lab:
     dispatcher = None if second is None else MainAgent(
         cast(JsonModel, kernel.executors[second]), kernel.project.root, machine)
     return Lab(kernel, agent, default_notifier(), tiers=_tiers(kernel.executors),
-               check_requirements=True, dispatcher=dispatcher)
+               check_requirements=True, dispatcher=dispatcher,
+               venue_brief=_venue_brief, venue_facts=_venue_facts)
+
+
+def _venue_brief(idea: str, now: datetime) -> str:
+    from .tools import venues
+
+    return venues.intake_brief(idea, now)
+
+
+def _venue_facts(target: str, now: datetime) -> dict[str, Any]:
+    from .tools import venues
+
+    return venues.facts(target, now)
 
 
 def _ask(q: Question) -> str:
@@ -610,6 +623,9 @@ def build_parser() -> argparse.ArgumentParser:
     tex_check.add_argument("--min-citations", type=int, default=None,
                            help="warn below this many cited works (default 15 for 6+ pages, "
                            "else 8)")
+    tex_check.add_argument("--venue", default=None,
+                           help="take the page limit and anonymity from the venue's entry in "
+                           "templates/venues/index.toml (e.g. ICLR, IJCAI)")
     tex_check.add_argument("--anonymous", action="store_true",
                            help="flag author names, emails, GitHub links, acknowledgements")
     tex_check.add_argument("--workspace", type=Path, default=None,
@@ -671,6 +687,48 @@ def build_parser() -> argparse.ArgumentParser:
     stats_run.add_argument("--spec", type=Path, default=None,
                            help="comparison spec (default: analysis/stats.toml)")
     stats_run.add_argument("--only", action="append", default=None, metavar="ID")
+    ven = groups.add_parser(
+        "venue", help="venue ranks, deadlines, page limits and templates from public data "
+        "(ccfddl/ccf-deadlines, templates/venues)").add_subparsers(dest="command", required=True)
+    ven_list = ven.add_parser("list", help="upcoming deadlines")
+    ven_list.add_argument("--ccf", default="A,B", help="ranks, comma-separated (default A,B)")
+    ven_list.add_argument("--sub", default="AI", help="CCF area: " + "AI, CG, CT, DB, DS, HI, MX, NW, SC, SE" + ", or all (default AI)")
+    ven_list.add_argument("--days", type=float, default=365)
+    ven_show = ven.add_parser("show", help="everything known about one venue")
+    ven_show.add_argument("name", nargs="+")
+    for vp in (ven_list, ven_show):
+        vp.add_argument("--offline", action="store_true", help="use the cached data only")
+        vp.add_argument("--json", action="store_true", help="print JSON")
+    rev = groups.add_parser(
+        "review", help="review aids from public review data").add_subparsers(
+        dest="command", required=True)
+    cal = rev.add_parser("calibrate", help="place a score on the venue's real rating scale "
+                         "(OpenReview scores via papercopilot/paperlists) and list the most "
+                         "similar submissions with their ratings and decisions")
+    cal.add_argument("paper_dir", type=Path, nargs="?", default=Path("paper"))
+    cal.add_argument("--venue", required=True, help="e.g. ICLR, NeurIPS, \"ICLR 2027 workshop\"")
+    cal.add_argument("--year", type=int, default=None,
+                     help="data year (default: the newest year with decisions)")
+    cal.add_argument("--text", default=None, help="title and abstract, instead of the paper")
+    cal.add_argument("--score", type=float, default=None,
+                     help="a mean rating to place on the scale")
+    cal.add_argument("-k", type=int, default=10, help="similar submissions to list")
+    cal.add_argument("--no-review-texts", action="store_true",
+                     help="skip OpenReview review texts even with an account")
+    cal.add_argument("-o", "--out", type=Path, default=None,
+                     help="write <out>.md and <out>.json (default: reports/calibration)")
+    cal.add_argument("--offline", action="store_true")
+    comp = groups.add_parser(
+        "compute", help="rented compute (cloud GPUs): provider, policy and quotes"
+    ).add_subparsers(dest="command", required=True)
+    comp.add_parser("status", help="configured provider and spending policy (compute.toml)")
+    comp_quote = comp.add_parser("quote", help="price a GPU at the configured provider and "
+                                 "say whether the policy would allow it")
+    comp_quote.add_argument("gpu")
+    comp_quote.add_argument("--hours", type=float, default=1.0)
+    comp_quote.add_argument("--count", type=int, default=1)
+    comp_quote.add_argument("--budget-left", type=float, default=0.0,
+                            help="project budget left, US dollars")
     svc = groups.add_parser("service", help="keep a project running as a systemd user service"
                             ).add_subparsers(dest="command", required=True)
     for name, help_text in (("install", "install, enable and start the service"),
@@ -797,7 +855,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = check_paper(args.paper_dir, args.main, args.page_limit, args.anonymous,
                                  workspace=args.workspace, arxiv=args.arxiv,
                                  min_citations=args.min_citations,
-                                 verify_refs=not args.no_verify_refs)
+                                 verify_refs=not args.no_verify_refs, venue=args.venue)
             if args.json:
                 _print_json(report.to_dict())
             else:
@@ -868,6 +926,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"{check.status}  {check.summary}")
             print("\n".join(f"  {d}" for d in check.details))
         return 1 if check.status == "FAIL" else 0
+    if args.group == "venue":
+        return _venue_command(args)
+    if args.group == "review":
+        return _calibrate_command(args)
+    if args.group == "compute":
+        return _compute_command(args)
     if args.group == "stats":
         from .figures.build import run_stats
 
@@ -917,6 +981,102 @@ def main(argv: Sequence[str] | None = None) -> int:
     except LoginRequiredError as exc:
         print(exc, file=sys.stderr)
         return 2
+
+
+def _venue_command(args: argparse.Namespace) -> int:
+    from .tools import venues
+
+    now = datetime.now(UTC)
+    cat = venues.catalog(offline=args.offline)
+    for w in cat.warnings:
+        print(f"warning: {w}", file=sys.stderr)
+    if args.command == "list":
+        ranks = {r.strip().upper() for r in args.ccf.split(",") if r.strip()}
+        subs = None if args.sub.lower() == "all" else {args.sub.upper()}
+        rows = venues.upcoming(cat, now, ccf=ranks, subs=subs, days=args.days)
+        if args.json:
+            _print_json({"sources": cat.sources, "rounds": [
+                {"venue": v.name, "ccf": v.ccf, "sub": v.sub, **asdict(r)} for v, r in rows]})
+        else:
+            print("\n".join(venues.round_line(v, r, now) for v, r in rows)
+                  or "No upcoming deadlines match.")
+        return 0
+    query = " ".join(args.name)
+    facts = venues.facts(query, now, cat)
+    if args.json:
+        _print_json(facts)
+    else:
+        print("\n".join(facts["lines"]))
+        print("\n".join(f"warning: {w}" for w in facts["warnings"]))
+    return 0 if facts["resolved"] or facts.get("ccf_level") else 1
+
+
+def _calibrate_command(args: argparse.Namespace) -> int:
+    from .integrations.literature.sources import LiteratureConfig
+    from .tools import calibration, venues
+    from .tools.datacache import DataUnavailable
+
+    entry = venues.local_venue(args.venue)
+    if not entry or not entry.get("paperlists"):
+        print(f"No OpenReview score data known for {args.venue!r}; known: "
+              + ", ".join(e["name"] for e in venues.local_index() if e.get("paperlists")),
+              file=sys.stderr)
+        return 2
+    this_year = datetime.now(UTC).year
+    years = [args.year] if args.year else list(range(this_year, this_year - 4, -1))
+    query = args.text if args.text is not None else calibration.paper_query(args.paper_dir)
+    config = LiteratureConfig.load()
+    user, pw = config.get("OPENREVIEW_USERNAME"), config.get("OPENREVIEW_PASSWORD")
+    creds = (user, pw) if user and pw and not args.no_review_texts else None
+    try:
+        cal = calibration.calibrate(entry["paperlists"], years, query, k=args.k,
+                                    score=args.score, credentials=creds, offline=args.offline)
+    except DataUnavailable as exc:
+        print(f"No usable score data: {exc}", file=sys.stderr)
+        return 1
+    if venues.is_workshop(args.venue):
+        cal.notes.append("the target is a workshop: these are main-conference scores; "
+                         "workshops accept below this bar")
+    out = args.out or Path("reports") / "calibration"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.with_suffix(".md").write_text(cal.render(), encoding="utf-8")
+    out.with_suffix(".json").write_text(json.dumps(cal.to_dict(), ensure_ascii=False,
+                                                   indent=1), encoding="utf-8")
+    print(cal.render())
+    print(f"Written: {out.with_suffix('.md')} and {out.with_suffix('.json')}")
+    return 0
+
+
+def _compute_command(args: argparse.Namespace) -> int:
+    from .core import compute
+
+    try:
+        policy = compute.Policy.load()
+    except (compute.ComputeError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if args.command == "status":
+        print(f"config: {compute.config_path()}"
+              f"{'' if compute.config_path().is_file() else ' (absent: defaults)'}")
+        print("\n".join(f"{k}: {v}" for k, v in asdict(policy).items()))
+        print(f"adapters: {', '.join(sorted(compute.PROVIDERS))}")
+        return 0
+    try:
+        prov = compute.provider(policy)
+        spec = compute.GpuSpec(args.gpu, args.count, max_hours=args.hours)
+        quotes = prov.quote(spec)
+    except compute.ComputeError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    for q in quotes:
+        auth = compute.authorize(spec, q, policy, budget_left_usd=args.budget_left,
+                                 compute_spent_usd=0.0)
+        verdict = ("allowed" if auth.allowed else "refused") + (
+            ", needs the user's approval" if auth.needs_approval and auth.allowed else "")
+        print(f"{q.provider} {q.gpu} ${q.usd_per_hour:.2f}/h, worst case "
+              f"${auth.worst_case_usd:.2f} for {auth.hours:g} h: {verdict}")
+        print("".join(f"  - {r}\n" for r in auth.reasons), end="")
+    return 0 if quotes else 1
 
 
 if __name__ == "__main__":

@@ -164,7 +164,15 @@ uv run tarlab undermind call <tool> --args '{"key": "value"}'
 uv run tarlab engine summary ../runs/circpack/codex/20261116_143042   # 汇总一次引擎运行
 uv run tarlab figures setup            # 创建论文图表专用环境（一次性）
 uv run tarlab figures build --workspace <工作区>   # 按 figures/spec.toml 生成图表
+uv run tarlab venue list --ccf B --sub AI  # 未来一年的 CCF A/B 截稿日期（ccfddl 数据，缓存一天）
+uv run tarlab venue show IJCAI 2027        # 某个会议或期刊的等级、截稿、页数、模板
+uv run tarlab review calibrate paper --venue ICLR --score 6   # 按会议真实审稿分数校准
+uv run tarlab compute status               # 云 GPU 的提供方和花费规则（compute.toml）
 ```
+
+- **投稿场所信息**：会议等级、截稿日期来自 ccfddl/ccf-deadlines（MIT，社区维护），页数、匿名要求和模板来自 `templates/venues/index.toml`（由各 `SOURCE.md` 整理，CCF 等级按第 7 版目录；两者不一致时以本地为准并给出提醒）。立项时主 Agent 拿到真实的截稿列表来出题；立项后平台查一次立项书里的目标会议，记进账本（`venue.facts`），之后每次决策都能看到，目标会议改了会重查。`tex check --venue ICLR` 直接套用该会议的页数（区分是否含参考文献）和匿名检查。
+- **审稿校准**：`tarlab review calibrate` 读取 Paper Copilot（papercopilot/paperlists）整理的 OpenReview 公开记录，给出该会议最近一年的打分刻度、各平均分段的录用率和最相似的投稿及其分数和结果，写进 `reports/calibration.md`。目前有数据的会议：ICLR、NeurIPS、ICML、CVPR、ICCV、ECCV、AAAI、IJCAI、CoRL、RSS、ICRA、IROS、ACM MM（各会议公开的字段不同，没有打分或拒稿记录的会说明）。OpenReview 对匿名请求要求人机验证，所以审稿正文要在 `literature.env` 里配 `OPENREVIEW_USERNAME` 和 `OPENREVIEW_PASSWORD` 才能取到。
+- **云 GPU（只有接口）**：`tar_lab/core/compute.py` 定好了提供方接口、花费闸门和账本记录：每次租用按“单价 × 时长上限”算最坏花费，必须同时在项目剩余预算和 `~/.config/tar-lab/compute.toml` 的单项目上限之内，默认每次都要你批准；租用中的机器按小时计入项目花费。目前没有接任何云服务商。
 
 ## 文献检索密钥
 
@@ -183,7 +191,7 @@ Undermind 不可用时，Agent 用 `literature` 工具查 OpenAlex、Semantic Sc
   chmod 600 ~/.config/tar-lab/literature.env
   ```
 
-  支持的键：`TARLAB_S2_API_KEY`（或 `SEMANTIC_SCHOLAR_API_KEY`）、`TARLAB_OPENALEX_API_KEY`（或 `OPENALEX_API_KEY`）、`TARLAB_OPENALEX_MAILTO`。同名环境变量优先于文件。文件对其他用户可读时会在 stderr 提醒你 `chmod 600`；密钥本身不会写进日志。
+  支持的键：`TARLAB_S2_API_KEY`（或 `SEMANTIC_SCHOLAR_API_KEY`）、`TARLAB_OPENALEX_API_KEY`（或 `OPENALEX_API_KEY`）、`TARLAB_OPENALEX_MAILTO`，以及审稿校准用的 `OPENREVIEW_USERNAME`、`OPENREVIEW_PASSWORD`（只用来登录后读取公开审稿）。同名环境变量优先于文件。文件对其他用户可读时会在 stderr 提醒你 `chmod 600`；密钥本身不会写进日志。
 - **限速**：最多 3 张工单并行，各有自己的文献服务进程，所以本机所有进程共用一个限速器（`~/.local/state/tar-lab/rate/`，遵循 `XDG_STATE_HOME`）：Semantic Scholar 两次请求至少间隔 1.05 秒（有没有密钥都一样，可用 `TARLAB_S2_MIN_INTERVAL` 调整），arXiv 至少间隔 3 秒（`TARLAB_ARXIV_MIN_INTERVAL`）。遇到 429/503 时按服务器的 `Retry-After` 等待（最多 60 秒），没有这个头就指数退避。
 - **检查配置**：`tarlab literature status` 显示密钥文件路径与权限（不是 0600 会警告）、Semantic Scholar / OpenAlex 密钥和 mailto 是否已设置及来源（环境变量名或文件，密钥最多只显示末 4 位）、各来源的最小请求间隔和距上次请求的时间。加 `--online` 会对每个来源发一次最小请求（走同一套请求头、密钥和限速器），报告 OK / HTTP 状态 / 错误和延迟；带密钥时 401/403 表示密钥无效，全部失败时退出码为 1。加 `--json` 输出 JSON。
 

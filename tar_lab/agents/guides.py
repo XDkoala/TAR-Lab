@@ -178,6 +178,9 @@ GUIDES: dict[str, str] = {
   the venue's `SOURCE.md` give the page limit and anonymity rules); if the venue is
   absent, download the official template from the venue's own site and record its URL in
   `paper/SOURCE.md`.
+  Deadlines, ranks and page limits come from `{sys.executable} -m tar_lab.cli venue show <venue>` (ccfddl
+  deadline data and the template index), never from memory; a workshop sets its own page
+  limit and template, so read its call for papers.
 - Related work covers the closest prior work found by the survey and novelty search, the
   standard methods and baselines of the area (e.g. the main model families the paper
   compares with or builds on), and the evaluation setting; a workshop paper usually cites
@@ -212,8 +215,9 @@ GUIDES: dict[str, str] = {
   this machine, as arXiv and venues use, Tectonic only as a fallback; restricted shell escape only; read
   `paper/build.log` on failure).
 - Before handing in the paper run
-  `{sys.executable} -m tar_lab.cli tex check paper` (add `--page-limit N` and `--anonymous`
-  as the target venue requires) and fix every FAIL; it builds a clean copy and checks the
+  `{sys.executable} -m tar_lab.cli tex check paper --venue <venue>` (for a venue in the
+  template index this applies its page limit, with or without references, and the anonymity
+  check; otherwise give `--page-limit N` and `--anonymous`) and fix every FAIL; it builds a clean copy and checks the
   log, embedded fonts, page count, bibliography, anonymity, image resolution, and that the
   generated figures and tables are current, unedited and reproducible. If the paper goes to
   arXiv, also run `{sys.executable} -m tar_lab.cli tex arxiv paper`: it builds with arXiv's
@@ -235,16 +239,25 @@ GUIDES: dict[str, str] = {
   add arms, metrics or experiments unless the design is invalid without them. Say plainly
   when it can be frozen as it is.
 - Paper review: review as a reviewer for the charter's target venue: summary, strengths,
-  weaknesses, major and minor issues, questions, and an overall score (1-10) with the
-  venue's usual meaning. Check that numbers match `results/`, that headline
+  weaknesses, major and minor issues, questions, and an overall score on the venue's own
+  rating scale. Calibrate it first: `{sys.executable} -m tar_lab.cli review calibrate paper --venue <venue>`
+  (OpenReview scores of the venue's latest year, via Paper Copilot) writes
+  `reports/calibration.md` with the scale, acceptance rate per mean-rating band and the most
+  similar submissions with their ratings and decisions (and review texts when an OpenReview
+  account is configured). In the review state which similar submissions this paper is
+  closest to in quality and why, and what acceptance rate the data shows for your score
+  (rerun with `--score <your score>`). The data is a reference, not a verdict; for a
+  workshop target say that these are main-conference scores. For a venue without score
+  data, say so and give a 1-10 score with the venue's usual meaning. Check that numbers match `results/`, that headline
   numbers come from the sealed final evaluation (`results/final/`), that citations exist
   (the `references` line of `tex check`), that related work covers the closest prior work
   and the standard baselines, and that each baseline in `eval/final/baselines.toml` is the
   official code or an established library, or a reimplementation with convincing parity
   evidence (run `{sys.executable} -m tar_lab.cli baselines check --online`); statistics
   should come from `results/stats/` (`tarlab stats run`), not hand-written tests.
-  Run `{sys.executable} -m tar_lab.cli tex check paper` (with the venue's `--page-limit` and
-  `--anonymous` if it is double-blind) and include its result in the review. Run
+  Run `{sys.executable} -m tar_lab.cli tex check paper --venue <venue>` (or with the venue's
+  `--page-limit` and `--anonymous` if it is not in the template index) and include its
+  result in the review. Run
   `{sys.executable} -m tar_lab.cli tex render paper`, look at every page image in
   `reports/paper_pages/` and review each figure and table: does it show what its caption
   and the text claim, is every label readable at print size, are the methods

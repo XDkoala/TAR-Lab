@@ -20,9 +20,9 @@
 
 | 编号 | 内容 | 做法 | 状态 |
 |---|---|---|---|
-| T4 | 投稿场所信息改用公开数据 | 用 CCF 推荐目录和开源的 ccfddl（ccf-deadlines）截稿数据确定会议等级、截稿日期、页数上限和模板，不让 agent 凭记忆回答 | 待做 |
-| T5 | 用 OpenReview 校准审稿 | 通过 OpenReview 公开 API 取目标会议同类论文的真实审稿意见和分数，给审稿 agent 作参照 | 待做 |
-| T6 | 云 GPU | 接 RunPod、Modal 等按量计费平台，算力花费计入预算并需用户审批；涉及付费账号，由用户决定平台和预算上限 | 待用户决定 |
+| T4 | 投稿场所信息改用公开数据 | ccfddl（ccf-deadlines）的截稿数据加上 `templates/venues/index.toml`（CCF 第 7 版等级、页数、匿名、模板）；`tarlab venue list/show`；立项提问拿到真实截稿列表，目标会议的事实记进账本给主 Agent；`tex check --venue` 套用页数和匿名规则 | 已完成（FIX-009） |
+| T5 | 用 OpenReview 校准审稿 | OpenReview 对匿名请求要求人机验证，所以分数改用 Paper Copilot（papercopilot/paperlists）整理的 OpenReview 公开记录：打分刻度、各分数段录用率、最相似投稿及其分数和结果；配了 OpenReview 账号时再取这些投稿的审稿正文。`tarlab review calibrate`，终审必须先校准 | 已完成（FIX-009）；审稿正文需要账号，未实测 |
+| T6 | 云 GPU | 接口已就绪（`tar_lab/core/compute.py`：提供方接口、最坏花费闸门、单项目上限、默认每次审批、按小时计入花费、未结束租用的清单）；还没接任何服务商，也没有让工单申请算力的流程。接入时要你定平台和预算上限 | 接口完成（FIX-009）；接入待用户决定 |
 
 ### 可选：有收益但不紧迫
 

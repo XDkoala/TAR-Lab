@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 
@@ -122,6 +122,10 @@ class Lab:
     check_requirements: bool = False
     # Optional second main agent on a cheaper model for routine wake-ups (see ``_route``).
     dispatcher: MainAgent | None = None
+    # Venue facts from public data (tar_lab.tools.venues): a brief for the intake, and the
+    # facts about the charter's target venue. ``None`` (tests) leaves them out.
+    venue_brief: Callable[[str, datetime], str] | None = None
+    venue_facts: Callable[[str, datetime], dict[str, Any]] | None = None
     _workers: dict[str, threading.Thread] = field(default_factory=dict, init=False, repr=False)
     _recovered: bool = field(default=False, init=False, repr=False)
 
@@ -164,8 +168,9 @@ class Lab:
         if not self._events("project.created"):
             self.ledger.append("project.created", None, {"idea": idea})
         pi_dir = self.kernel.project.root / "pi"
+        brief = self._venue_brief(idea)
         (questions, usage), model = self._call_main(
-            lambda a: a.intake_questions(idea, pi_dir / "intake-questions"))
+            lambda a: a.intake_questions(idea, pi_dir / "intake-questions", brief))
         answers = []
         for q in questions:
             answer = ask(q).strip() or q.default
@@ -174,14 +179,40 @@ class Lab:
             "answers": [{**asdict(q), "answer": a} for q, a in answers],
             "usage": asdict(usage), "model": model})
         (charter, usage), model = self._call_main(
-            lambda a: a.draft_charter(idea, answers, pi_dir / "intake-charter"))
+            lambda a: a.draft_charter(idea, answers, pi_dir / "intake-charter", brief))
         if not confirm(charter):
             self.ledger.append("intake.rejected", None, {"charter": charter.to_dict()})
             return None
         self.ledger.append("project.charter", None,
                            {"charter": charter.to_dict(), "usage": asdict(usage),
                             "model": model})
+        self._record_venue(charter)
         return charter
+
+    def _venue_brief(self, idea: str) -> str:
+        if self.venue_brief is None:
+            return ""
+        try:
+            text = self.venue_brief(idea, self.clock())
+        except Exception as exc:  # noqa: BLE001 - public data is optional for the intake
+            self.ledger.append("venue.brief", None, {"error": f"{type(exc).__name__}: {exc}"})
+            return ""
+        self.ledger.append("venue.brief", None, {"text": text})
+        return text
+
+    def _record_venue(self, charter: Charter) -> None:
+        """Look the charter's target venue up once per value (again after a change)."""
+        if self.venue_facts is None:
+            return
+        last = self._events("venue.facts")
+        if last and last[-1].payload.get("query") == charter.target_venue:
+            return
+        try:
+            facts = self.venue_facts(charter.target_venue, self.clock())
+        except Exception as exc:  # noqa: BLE001 - recorded; the agents fall back to the CLI
+            facts = {"query": charter.target_venue, "resolved": None, "lines": [],
+                     "warnings": [f"venue lookup failed: {type(exc).__name__}: {exc}"]}
+        self.ledger.append("venue.facts", None, facts)
 
     def reply(self, qid: str, answer: str, *, auto: bool = False) -> None:
         if qid not in self.questions():
@@ -249,6 +280,7 @@ class Lab:
         self._rerun_replies(charter)
         self._verify_seals(charter)
         charter = self.charter() or charter
+        self._record_venue(charter)
         exhausted = self._budget(charter)
         agent_down = _executor_of(self._main()) in self.kernel.unavailable()
         if busy and not agent_down and (self._urgent_message() or self._settled()):
@@ -352,7 +384,8 @@ class Lab:
         models = {name: str(getattr(ex, "model", name)) for name, ex in
                   self.kernel.executors.items()}
         return project_spend(self.ledger.events(), self.ledger.orders(),
-                             lambda e: models.get(e, e), str(getattr(self.agent.model, "model", "")))
+                             lambda e: models.get(e, e), str(getattr(self.agent.model, "model", "")),
+                             now=self.clock())
 
     def _budget(self, charter: Charter) -> bool:
         """Warn at 80 % of the budget; at 100 % hold new orders and ask the user whether to
@@ -917,6 +950,8 @@ class Lab:
         lines = [f"About ${spend.usd:.2f} of the ${charter.budget_usd:g} budget "
                  f"({spend.usd / charter.budget_usd:.0%}), estimated at API list prices."
                  if charter.budget_usd > 0 else f"About ${spend.usd:.2f}; the budget is $0."]
+        if spend.compute_usd:
+            lines.append(f"Of which ${spend.compute_usd:.2f} on rented compute.")
         if spend.unpriced:
             lines.append(f"No price known (counted as $0): {', '.join(spend.unpriced)}.")
         if spend.usd >= charter.budget_usd:
@@ -1038,6 +1073,13 @@ class Lab:
                 lines.append(f"- {e.order_id}: {len(e.payload['files'])} files sealed"
                              f"{' (rerun allowed by the user)' if e.payload['rerun'] else ''}; "
                              f"{state}")
+        venue = self._events("venue.facts")
+        if venue:
+            v = venue[-1].payload
+            end = self.clock() + timedelta(hours=max(0.0, charter.deadline_hours - elapsed))
+            lines += ["## Target venue (public data; `tarlab venue show <name>` for more)",
+                      *v.get("lines", []), *(f"- warning: {w}" for w in v.get("warnings", [])),
+                      f"- the project's own deadline is {end:%Y-%m-%d %H:%M} UTC"]
         reports = self.kernel.project.workspace / "reports"
         files = sorted(p.name for p in reports.iterdir()) if reports.is_dir() else []
         lines += ["## Files", f"workspace: {self.kernel.project.workspace}",

@@ -74,7 +74,8 @@ class Clock:
 
 def make_lab(tmp_path: Path, model: FakeModel, results: list[WorkResult] | None = None,
              clock: Callable[[], datetime] | None = None, executor: Any = None,
-             threaded: bool = False, confirm_finish: bool = False) -> tuple[Lab, list[str]]:
+             threaded: bool = False, confirm_finish: bool = False,
+             **lab_kw: Any) -> tuple[Lab, list[str]]:
     project = Project(tmp_path / "proj")
     project.init()
     executor = executor or FakeExecutor(results or [])
@@ -87,7 +88,7 @@ def make_lab(tmp_path: Path, model: FakeModel, results: list[WorkResult] | None 
 
     lab = Lab(kernel, MainAgent(model, project.root), Notes(),
               {"high": "fake", "medium": "fake", "low": "fake"}, clock or Clock(), threaded,
-              confirm_finish=confirm_finish)
+              confirm_finish=confirm_finish, **lab_kw)
     lab.start("write a world model paper", ask=lambda q: "", confirm=lambda c: True)
     return lab, sent
 
@@ -833,3 +834,31 @@ def test_design_rounds_are_counted_and_review_kind_recorded(tmp_path: Path) -> N
     params = [s.order.params for s in lab.ledger.orders().values()]
     assert params == [{}, {"review": "interim"}]
     assert "1 designer order(s) and 1 interim review(s)" in model.prompts[-1]
+
+
+def test_venue_facts_reach_the_intake_and_the_main_agent(tmp_path: Path) -> None:
+    looked_up: list[str] = []
+
+    def facts(target: str, now: datetime) -> dict[str, Any]:
+        looked_up.append(target)
+        if target == "boom":
+            raise OSError("offline")
+        return {"query": target, "resolved": "IJCAI", "lines": ["IJCAI: CCF B; next 2027-01-12"],
+                "warnings": ["stale data"]}
+
+    model = FakeModel([decision(changes=[{"field": "target_venue", "value": "boom"}]),
+                       decision()])
+    lab, _ = make_lab(tmp_path, model, venue_brief=lambda idea, now: "VENUE BRIEF: IJCAI 2027",
+                      venue_facts=facts)
+    assert "VENUE BRIEF: IJCAI 2027" in model.prompts[0]  # intake questions
+    assert "VENUE BRIEF: IJCAI 2027" in model.prompts[1]  # charter draft
+    assert looked_up == ["workshop"]
+    lab.step()  # decision 1 changes the target venue
+    prompt = model.prompts[-1]
+    assert "## Target venue" in prompt and "IJCAI: CCF B" in prompt and "stale data" in prompt
+    lab.step()
+    assert looked_up == ["workshop", "boom"]  # looked up again after the change
+    last = lab._events("venue.facts")[-1].payload
+    assert last["query"] == "boom" and "venue lookup failed" in last["warnings"][0]
+    lab.step()
+    assert looked_up == ["workshop", "boom"]  # once per value

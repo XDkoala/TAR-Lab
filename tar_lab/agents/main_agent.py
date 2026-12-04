@@ -81,6 +81,10 @@ Rules:
 - Respect the charter: deadline, budget, constraints, and approval points. Before moving past
   an approval point listed in the charter, ask the user with kind "approval" and include a
   safe default. Ask nothing else unless it truly blocks progress.
+- Venue ranks, deadlines and page limits come from the venue facts the platform gives you
+  (public data: ccfddl deadlines, the CCF 7th edition list, official templates), never from
+  memory. If the target venue's deadline has passed or falls before the work can be done,
+  tell the user and propose the next suitable venue.
 - Work that does not depend on an open question may continue while you wait for the answer.
 - Orders run in parallel: up to three at once, engineer orders (which may use the GPU) one at
   a time. Orders dispatched together must not depend on each other. You are woken whenever
@@ -209,9 +213,10 @@ class MainAgent:
         machine = f"\n\nMachine:\n{self.machine}" if self.machine else ""
         return f"{PI_BRIEF}{_roles()}{machine}"
 
-    def intake_questions(self, idea: str, log_dir: Path) -> tuple[list[Question], Usage]:
+    def intake_questions(self, idea: str, log_dir: Path,
+                         facts: str = "") -> tuple[list[Question], Usage]:
         prompt = f"""\
-{self._brief()}
+{self._brief()}{_facts(facts)}
 
 A user just started a project with this request:
 <request>
@@ -225,7 +230,8 @@ question needs a default the user can accept by pressing Enter: `default` must r
 exact text of one of the `options` (never empty). For budget, offer 2-3 tiers in US dollars
 of model and compute spend; for the deadline, 2-3 tiers in hours or days; say briefly what
 each tier makes likely or unlikely. Write the questions in the user's language. `key` is a
-short snake_case identifier."""
+short snake_case identifier. If the user names a venue level (e.g. CCF B) but no venue,
+offer concrete venues from the venue facts whose deadline the project can meet."""
         data, usage = self.model.ask(prompt, INTAKE_SCHEMA, cwd=self.root, log_dir=log_dir)
         questions = []
         for q in data["questions"][:4]:
@@ -237,10 +243,10 @@ short snake_case identifier."""
         return questions, usage
 
     def draft_charter(self, idea: str, answers: Sequence[tuple[Question, str]],
-                      log_dir: Path) -> tuple[Charter, Usage]:
+                      log_dir: Path, facts: str = "") -> tuple[Charter, Usage]:
         qa = "\n".join(f"- {q.text}\n  answer: {a}" for q, a in answers) or "- (none)"
         prompt = f"""\
-{self._brief()}
+{self._brief()}{_facts(facts)}
 
 Turn this request and the user's intake answers into a project charter.
 <request>
@@ -256,7 +262,9 @@ where the user must confirm (use only what the user asked for; if unsure, just "
 `risk_notes` states plainly, in the user's language, what this budget and deadline make
 unlikely, and anything in the request that is unrealistic. `on_timeout` is what happens when
 the user does not answer an approval in time: "default" takes the safe default, "suspend"
-pauses the project."""
+pauses the project. `target_venue` names a concrete venue and year when one was chosen
+(e.g. "IJCAI 2027", "NeurIPS 2027 workshop"), checked against the venue facts; a deadline
+before the project can end is unrealistic and goes into `risk_notes`."""
         data, usage = self.model.ask(prompt, CHARTER_SCHEMA, cwd=self.root, log_dir=log_dir)
         return Charter.from_dict({**data, "idea": idea}), usage
 
@@ -275,6 +283,10 @@ then write `final_summary` for the user, who must confirm."""
         schema = DISPATCH_SCHEMA if dispatcher else DECISION_SCHEMA
         data, usage = self.model.ask(prompt, schema, cwd=self.root, log_dir=log_dir)
         return Decision.from_dict(data), usage
+
+
+def _facts(text: str) -> str:
+    return f"\n\n{text}" if text.strip() else ""
 
 
 def compact(data: Any, limit: int = 600) -> str:

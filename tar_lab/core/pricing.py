@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from .ledger import Event, OrderState
 from .workorder import Usage
@@ -35,6 +36,7 @@ def estimate_usd(model: str, usage: Usage) -> float | None:
 class Spend:
     usd: float
     unpriced: tuple[str, ...]  # orders whose model has no known price, counted as $0
+    compute_usd: float = 0.0  # rented compute (cloud GPUs), included in ``usd``
 
 
 def order_cost(state: OrderState, model: str) -> float | None:
@@ -44,8 +46,13 @@ def order_cost(state: OrderState, model: str) -> float | None:
 
 
 def project_spend(events: Iterable[Event], orders: Mapping[str, OrderState],
-                  model_of: Callable[[str], str], main_model: str) -> Spend:
-    """Estimated dollars spent: work orders plus the main agent's own calls."""
+                  model_of: Callable[[str], str], main_model: str,
+                  now: datetime | None = None) -> Spend:
+    """Estimated dollars spent: work orders, the main agent's own calls and rented
+    compute (see ``tar_lab.core.compute``)."""
+    from .compute import compute_spend
+
+    events = list(events)
     usd, unpriced = 0.0, []
     for oid, state in orders.items():
         cost = order_cost(state, model_of(state.order.executor))
@@ -56,4 +63,5 @@ def project_spend(events: Iterable[Event], orders: Mapping[str, OrderState],
         if e.kind in MAIN_AGENT_USAGE and "usage" in e.payload:
             model = e.payload.get("model") or main_model  # older events name no model
             usd += estimate_usd(model, Usage(**e.payload["usage"])) or 0.0
-    return Spend(usd, tuple(unpriced))
+    compute = compute_spend(events, now or datetime.now(UTC))
+    return Spend(usd + compute, tuple(unpriced), compute)
