@@ -7,11 +7,16 @@
   ``previous_response_id``, so only new input is sent; reasoning carries over server-side.
 
 Tools are given in a neutral form ``{"name", "description", "parameters"}``.
+
+A service that rejects the profile's ``json_mode`` (HTTP 400 naming the response format) is
+retried one step down, ``json_schema`` -> ``json_object`` -> ``none``, and the step is kept
+for the rest of the process. The schema is still enforced by the caller's validation.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -47,6 +52,32 @@ class Conversation(Protocol):
         ...
 
 
+JSON_STEPS = {"json_schema": "json_object", "json_object": "none"}
+_effective_mode: dict[str, str] = {}
+
+
+def json_mode(profile: Profile) -> str:
+    """The JSON mode in use for ``profile`` (lower than configured after a step down)."""
+    return _effective_mode.get(profile.executor, profile.json_mode)
+
+
+def _with_json_fallback(profile: Profile, schema: dict[str, Any] | None,
+                        request: Callable[[str], Any]) -> Any:
+    while True:
+        mode = json_mode(profile)
+        try:
+            return request(mode)
+        except ApiError as exc:
+            text = str(exc).lower()
+            lower = JSON_STEPS.get(mode)
+            if schema is None or lower is None or "http 400" not in text or not any(
+                    w in text for w in ("response_format", "json", "schema", "text.format")):
+                raise
+            print(f"{profile.executor}: service rejected json_mode={mode}; using {lower}",
+                  file=sys.stderr)
+            _effective_mode[profile.executor] = lower
+
+
 def open_conversation(profile: Profile) -> Conversation:
     return ResponsesConversation(profile) if profile.wire == "responses" else \
         ChatConversation(profile)
@@ -65,20 +96,25 @@ class ChatConversation:
 
     def send(self, *, tools: Sequence[dict[str, Any]] = (),
              schema: dict[str, Any] | None = None, timeout: float | None = None) -> Turn:
-        fmt = None
-        if schema is not None and self.profile.json_mode == "json_schema":
-            fmt = {"type": "json_schema",
-                   "json_schema": {"name": "answer", "schema": schema, "strict": True}}
-        elif schema is not None and self.profile.json_mode == "json_object":
-            fmt = {"type": "json_object"}
-        message, usage = chat(self.profile, self.messages,
-                              tools=[{"type": "function", "function": dict(t)} for t in tools],
-                              response_format=fmt, timeout=timeout)
-        # Reasoning text some services return (e.g. reasoning_content) is not sent back.
+        def request(mode: str) -> tuple[dict[str, Any], Usage]:
+            fmt = None
+            if schema is not None and mode == "json_schema":
+                fmt = {"type": "json_schema", "json_schema": {
+                    "name": "answer", "schema": schema, "strict": self.profile.json_strict}}
+            elif schema is not None and mode == "json_object":
+                fmt = {"type": "json_object"}
+            return chat(self.profile, self.messages,
+                        tools=[{"type": "function", "function": dict(t)} for t in tools],
+                        response_format=fmt, timeout=timeout)
+
+        message, usage = _with_json_fallback(self.profile, schema, request)
         reply: dict[str, Any] = {"role": "assistant", "content": message.get("content") or ""}
         raw_calls = message.get("tool_calls") or []
         if raw_calls:
             reply["tool_calls"] = raw_calls
+        # Reasoning text (reasoning_content) is only sent back when the profile asks for it.
+        if self.profile.replay_reasoning and message.get("reasoning_content"):
+            reply["reasoning_content"] = message["reasoning_content"]
         self.messages.append(reply)
         calls = tuple(ToolCall(str(c.get("id", "")), str((c.get("function") or {}).get("name", "")),
                                str((c.get("function") or {}).get("arguments") or "{}"))
@@ -108,14 +144,19 @@ class ResponsesConversation:
         if tools:
             # Not strict: optional parameters and MCP schemas do not meet strict mode's rules.
             body["tools"] = [{"type": "function", **t, "strict": False} for t in tools]
-        if schema is not None and self.profile.json_mode == "json_schema":
-            body["text"] = {"format": {"type": "json_schema", "name": "answer",
-                                       "schema": schema, "strict": True}}
-        elif schema is not None and self.profile.json_mode == "json_object":
-            body["text"] = {"format": {"type": "json_object"}}
         if self.profile.max_output_tokens:
             body["max_output_tokens"] = self.profile.max_output_tokens
-        data = post(self.profile, "responses", body, timeout=timeout)
+
+        def request(mode: str) -> dict[str, Any]:
+            body.pop("text", None)
+            if schema is not None and mode == "json_schema":
+                body["text"] = {"format": {"type": "json_schema", "name": "answer",
+                                           "schema": schema, "strict": self.profile.json_strict}}
+            elif schema is not None and mode == "json_object":
+                body["text"] = {"format": {"type": "json_object"}}
+            return post(self.profile, "responses", body, timeout=timeout)
+
+        data = _with_json_fallback(self.profile, schema, request)
         if data.get("status") == "failed" or data.get("error"):
             raise ApiError(f"{self.profile.executor}: response failed: "
                            f"{str(data.get('error'))[:500]}")

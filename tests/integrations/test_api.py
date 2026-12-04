@@ -8,7 +8,7 @@ import pytest
 
 from tar_lab.core import preflight, pricing
 from tar_lab.core.workorder import Attempt, Limits, McpServer, Usage, WorkOrder
-from tar_lab.integrations.api import ApiConfig, ApiExecutor, executors
+from tar_lab.integrations.api import ApiConfig, ApiExecutor, conversation, executors, smoke
 from tar_lab.integrations.api.client import ApiError, chat
 from tar_lab.integrations.api.policy import Policy
 from tar_lab.integrations.cli_agents.process import quota_error
@@ -18,6 +18,7 @@ from tests.fake_openai import KEY, FakeOpenAI, call, message, secret_free, write
 @pytest.fixture(autouse=True)
 def _key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FAKE_API_KEY", KEY)
+    monkeypatch.setattr(conversation, "_effective_mode", {})
 
 
 def _executor(tmp_path: Path, url: str, extra: str = "") -> ApiExecutor:
@@ -294,3 +295,65 @@ def test_responses_wire_runs_the_tool_loop(tmp_path: Path) -> None:
                if i.get("type") == "function_call_output"}
     assert outputs["c1"].startswith("Wrote") and outputs["c2"].startswith("Denied")
     assert secret_free(tmp_path / "attempt") == []
+
+
+SCHEMA = {"type": "object", "required": ["questions"],
+          "properties": {"questions": {"type": "array"}}}
+
+
+def test_rejected_json_mode_steps_down_and_is_remembered(tmp_path: Path) -> None:
+    rejected = (400, {"error": {"message": "response_format json_schema is not supported"}})
+    replies = [rejected, message('{"questions": []}'), message('{"questions": [1]}')]
+    with FakeOpenAI(replies).running() as fake:
+        ex = _executor(tmp_path, fake.url, 'json_mode = "json_schema"\njson_strict = false')
+        assert ex.ask("Ask.", SCHEMA, cwd=tmp_path, log_dir=tmp_path / "a")[0] == {"questions": []}
+        assert ex.ask("Ask.", SCHEMA, cwd=tmp_path, log_dir=tmp_path / "b")[0] == \
+            {"questions": [1]}
+    formats = [r["body"]["response_format"] for r in fake.requests]
+    assert formats[0]["json_schema"]["strict"] is False
+    assert [f["type"] for f in formats] == ["json_schema", "json_object", "json_object"]
+    assert conversation.json_mode(ex.profile) == "json_object"
+
+
+def test_unrelated_400_is_not_stepped_down(tmp_path: Path) -> None:
+    with FakeOpenAI([(400, {"error": {"message": "bad model"}})]).running() as fake:
+        ex = _executor(tmp_path, fake.url, 'json_mode = "json_schema"')
+        with pytest.raises(ApiError, match="bad model"):
+            ex.ask("Ask.", SCHEMA, cwd=tmp_path, log_dir=tmp_path / "a")
+    assert len(fake.requests) == 1 and conversation.json_mode(ex.profile) == "json_schema"
+
+
+def _thinking(content: str = "", calls: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    reply = message(content, calls)
+    reply["choices"][0]["message"]["reasoning_content"] = "thinking..."
+    return reply
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_reasoning_is_replayed_only_when_asked(tmp_path: Path, replay: bool) -> None:
+    replies = [_thinking(calls=[call("add", {"a": 1, "b": 2})]), _thinking("3")]
+    with FakeOpenAI(replies).running() as fake:
+        ex = _executor(tmp_path, fake.url, f"replay_reasoning = {str(replay).lower()}")
+        chat_ = conversation.open_conversation(ex.profile)
+        chat_.user("add")
+        turn = chat_.send(tools=[smoke.ADD_TOOL])
+        chat_.tool_result(turn.calls[0], "3")
+        chat_.send(tools=[smoke.ADD_TOOL])
+    assistant = fake.requests[1]["body"]["messages"][1]
+    assert ("reasoning_content" in assistant) is replay
+
+
+def test_smoke_reports_each_check(tmp_path: Path) -> None:
+    replies = [message("ok"), message('{"product": 51, "confidence": "high"}'),
+               message(tool_calls=[call("add", {"a": 1234, "b": 5678})]), message("6,912")]
+    with FakeOpenAI(replies).running() as fake:
+        ex = _executor(tmp_path, fake.url)
+        checks = smoke.run(ex)
+    assert [(c.name, c.ok) for c in checks] == [("reply", True), ("json", True), ("tools", True)]
+    assert fake.requests[3]["body"]["messages"][-1] == \
+        {"role": "tool", "tool_call_id": "c1", "content": "6912"}
+    assert "$" in checks[0].line(ex)
+    no_usage = {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+    with FakeOpenAI([no_usage]).running() as fake:
+        reply = smoke._plain(_executor(tmp_path, fake.url))
+    assert not reply.ok and "no token usage" in reply.detail

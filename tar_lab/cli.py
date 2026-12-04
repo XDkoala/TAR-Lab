@@ -410,6 +410,11 @@ def build_parser() -> argparse.ArgumentParser:
                                "agent CLIs, API models, TeX Live, poppler, figures, ...)")
     doctor.add_argument("--online", action="store_true",
                         help="also send one minimal request to each API model")
+    api = groups.add_parser("api", help="API model profiles (models.toml)").add_subparsers(
+        dest="command", required=True)
+    api_smoke = api.add_parser("smoke", help="check a profile against the real service: reply, "
+                               "JSON answer, two-turn tool call, usage (costs cents)")
+    api_smoke.add_argument("--profile", help="profile name (default: the default profile)")
     dv = groups.add_parser("devin", help="Devin CLI (high-tier executor)").add_subparsers(
         dest="command", required=True)
     dv_usage = dv.add_parser("usage", help="plan quota left (reads the interactive /usage "
@@ -654,6 +659,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         _print_json(anyio.run(Literature().search, args.query, args.limit, args.year_from))
         return 0
+    if args.group == "api":
+        from .integrations.api import ApiConfig
+        from .integrations.api import executors as api_executors
+        from .integrations.api.smoke import run as smoke
+
+        config = ApiConfig.load()
+        name = f"api:{args.profile}" if args.profile else "api"
+        executor = api_executors(config).get(name)
+        if executor is None:
+            print(f"No profile {args.profile or '(default)'} in {config.path}", file=sys.stderr)
+            return 1
+        if (problem := executor.unavailable()):
+            print(problem, file=sys.stderr)
+            return 1
+        print(f"{executor.name}: {executor.model} at {executor.profile.base_url} "
+              f"(wire {executor.profile.wire})")
+        checks = smoke(executor)
+        print("\n".join(c.line(executor) for c in checks))
+        return 0 if all(c.ok for c in checks) else 1
     if args.group == "doctor":
         from .core import preflight
         from .orchestration.lab import ROLES

@@ -24,12 +24,28 @@ environment variable (``key_env``) or a ``0600`` file (``key_file``) that holds 
     key_env = "DEEPSEEK_API_KEY"
     price = { input = 2.0, cached_input = 0.5, output = 8.0, currency = "CNY" }
 
+    [profiles.maas]           # Huawei Cloud MaaS (Guiyang); prices from its billing page
+    base_url = "https://api.modelarts-maas.com/openai/v1"
+    model = "deepseek-v4.1-flash-1017"
+    key_env = "MAAS_API_KEY"
+    price = { input = 2.0, cached_input = 0.2, output = 8.0, currency = "CNY" }  # peak hours
+    json_mode = "json_schema"
+    json_strict = false         # MaaS fixes "strict" to false
+    # extra_body = { chat_template_kwargs = { thinking = false } }   # thinking off
+
     [policy]                  # commands the API executor may run (see .policy)
     allow = ["make"]          # added to the defaults
     deny = ["^git push"]      # regexes on the command line, added to the defaults
 
 A profile without a price is unusable: the budget gate must never count its calls as $0.
-Prices are converted to dollars here; the ledger only holds dollars.
+Prices are converted to dollars here; the ledger only holds dollars. Services with peak and
+off-peak prices (MaaS) take the peak price, so spend is never underestimated.
+
+``json_mode`` is where to start: if the service rejects that ``response_format`` (HTTP 400),
+the client steps down (``json_schema`` -> ``json_object`` -> ``none``) and remembers it for
+the process; answers are validated against the schema either way. ``replay_reasoning`` sends
+the ``reasoning_content`` a model returned back with its tool calls, for services that require
+it in thinking mode. ``tarlab api smoke`` checks a profile against the real service.
 """
 
 from __future__ import annotations
@@ -67,6 +83,8 @@ class Profile:
     key_file: str = ""
     price: Price | None = None
     json_mode: str = "json_object"
+    json_strict: bool = True  # "strict" in json_schema requests
+    replay_reasoning: bool = False  # send reasoning_content back with tool calls (chat wire)
     wire: str = "chat"  # "chat" (Chat Completions) or "responses" (OpenAI Responses API)
     max_output_tokens: int | None = None
     request_timeout: float = 600.0
@@ -207,6 +225,8 @@ def _profile(name: str, raw: dict[str, Any], rates: dict[str, float]) -> Profile
         name=name, base_url=str(raw.get("base_url", "")).rstrip("/"),
         model=str(raw.get("model", "")), key_env=str(raw.get("key_env", "")),
         key_file=str(raw.get("key_file", "")), price=price, json_mode=mode, wire=wire,
+        json_strict=bool(raw.get("json_strict", True)),
+        replay_reasoning=bool(raw.get("replay_reasoning", False)),
         max_output_tokens=raw.get("max_output_tokens"),
         request_timeout=float(raw.get("request_timeout", 600.0)),
         max_steps=int(raw.get("max_steps", 300)),
