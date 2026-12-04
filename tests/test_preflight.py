@@ -87,3 +87,14 @@ def test_without_tex_topic_review_runs_paper_is_rejected_and_agent_is_told(
     lab._findings = None
     lab._capabilities()
     assert "cannot run" not in lab.agent.machine
+
+
+def test_cli_bin_pointing_nowhere_is_unavailable(tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    from tar_lab.integrations.cli_agents import codex, devin
+
+    monkeypatch.setenv("TARLAB_CODEX_BIN", str(tmp_path / "nope"))
+    monkeypatch.setenv("TARLAB_DEVIN_BIN", str(tmp_path / "nope"))
+    assert "not found at" in (codex.CodexExecutor().unavailable() or "")
+    with pytest.raises(FileNotFoundError):
+        devin.find_devin()

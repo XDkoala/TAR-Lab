@@ -46,6 +46,8 @@ def find_codex() -> str:
         found = str(BUNDLED_CODEX)
     if not found:
         raise FileNotFoundError("codex CLI not found; set TARLAB_CODEX_BIN")
+    if os.sep in found and not os.access(found, os.X_OK):
+        raise FileNotFoundError(f"codex CLI not found at {found} (TARLAB_CODEX_BIN)")
     return found
 
 

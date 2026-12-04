@@ -48,6 +48,8 @@ def find_devin() -> str:
         found = str(BUNDLED_DEVIN)
     if not found:
         raise FileNotFoundError("devin CLI not found; set TARLAB_DEVIN_BIN")
+    if os.sep in found and not os.access(found, os.X_OK):
+        raise FileNotFoundError(f"devin CLI not found at {found} (TARLAB_DEVIN_BIN)")
     return found
 
 
