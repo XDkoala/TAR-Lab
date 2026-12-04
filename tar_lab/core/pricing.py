@@ -17,8 +17,11 @@ MAIN_AGENT_USAGE = frozenset({"pi.decision", "pi.escalated", "intake.questions",
                               "intake.draft", "intake.answers", "project.charter"})
 
 # US dollars per million tokens: (uncached input, cached input, output).
-# Source: https://developers.openai.com/api/docs/models/gpt-6.1-sol (checked 2026-11-17).
+# Source: https://developers.openai.com/api/docs/models/gpt-6.2-sol (checked 2026-12-04).
 PRICES: dict[str, tuple[float, float, float]] = {
+    "gpt-6.2-sol": (2.00, 0.10, 10.00),
+    # Kept for older ledgers. Source: https://developers.openai.com/api/docs/models/gpt-6.1-sol
+    # (checked 2026-11-17).
     "gpt-6.1-sol": (2.00, 0.10, 10.00),
     # Source: `devin models` (Devin CLI 3000.14, checked 2026-11-21).
     "claude-opus-5-5-medium": (4.00, 0.20, 20.00),

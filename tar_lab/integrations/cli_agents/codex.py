@@ -51,7 +51,7 @@ def find_codex() -> str:
 
 @dataclass
 class CodexExecutor:
-    model: str = "gpt-6.1-sol"
+    model: str = "gpt-6.2-sol"
     reasoning_effort: str = "medium"
     # Codex's bwrap sandbox needs unprivileged user namespaces, which Ubuntu 24.04 blocks by
     # default; "bypass" runs unsandboxed and relies on the kernel's snapshots and limits.

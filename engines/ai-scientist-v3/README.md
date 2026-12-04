@@ -13,7 +13,7 @@ uv sync --frozen
 HEADLESS_BIN=/path/to/headless/dist/cli.js HEADLESS_BILLING=subscription \
   .venv/bin/python -m src.investigation.cli \
   paths.task_dir=examples/circpack paths.results_dir=/tmp/run agent.name=codex \
-  agent.model=gpt-6.1-sol execution.max_idea_cycles=2
+  agent.model=gpt-6.2-sol execution.max_idea_cycles=2
 ```
 
 `python -m src.investigation.cli --help` lists every key. Agents launch through the pinned

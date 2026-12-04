@@ -3,7 +3,7 @@
 - ``chat``: Chat Completions (``/chat/completions``), what most OpenAI-compatible services
   (DeepSeek, Qwen, MaaS, ...) offer. The whole history is sent every turn.
 - ``responses``: OpenAI's Responses API (``/responses``), needed by models that cannot
-  combine reasoning with tools on Chat Completions (e.g. ``gpt-6.1-sol``). Turns chain with
+  combine reasoning with tools on Chat Completions (e.g. ``gpt-6.2-sol``). Turns chain with
   ``previous_response_id``, so only new input is sent; reasoning carries over server-side.
 
 Tools are given in a neutral form ``{"name", "description", "parameters"}``.
