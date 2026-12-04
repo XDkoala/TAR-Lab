@@ -706,7 +706,7 @@ class Lab:
         executors = set(roles_on)
         agents = [self.agent, *([self.dispatcher] if self.dispatcher else [])]
         for agent in map(_executor_of, agents):
-            if agent in ("codex", "devin"):
+            if agent in self.kernel.executors:
                 executors.add(agent)
                 roles_on[agent] = preflight.ALL_ROLES  # the main agents decide for every stage
         return preflight.requirements(executors, roles_on)

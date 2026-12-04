@@ -9,6 +9,7 @@ from tar_lab.cli import _fallbacks, _tiers
 from tar_lab.core.ledger import Ledger
 from tar_lab.core.workorder import Limits, McpServer, Usage, WorkOrder
 from tar_lab.integrations.cli_agents import devin as dv
+from tar_lab.integrations.cli_agents.codex import CodexExecutor
 from tar_lab.integrations.cli_agents.devin import DevinExecutor, extract_report
 from tar_lab.orchestration.kernel import Kernel, Project
 
@@ -88,10 +89,10 @@ def test_parse_usage() -> None:
 
 
 def test_tiers_and_fallbacks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    executors = {"codex": object(), "devin": object()}
     fake = tmp_path / "devin"
     fake.write_text("#!/bin/sh\n")
     fake.chmod(0o755)
+    executors = {"codex": CodexExecutor(binary=str(fake)), "devin": DevinExecutor()}
     monkeypatch.setenv("TARLAB_DEVIN_BIN", str(fake))
     monkeypatch.delenv("TARLAB_TIERS", raising=False)
     assert _tiers(executors) == {"high": "devin", "medium": "codex", "low": "codex"}

@@ -76,6 +76,28 @@ def _devin() -> str | None:
     return None if "Logged in" in out.stdout else "the devin CLI is not logged in"
 
 
+def _api(name: str, online: bool) -> Callable[[], str | None]:
+    def check() -> str | None:
+        from tar_lab.integrations.api import ApiConfigError, executors
+
+        try:
+            found = executors()
+        except ApiConfigError as exc:
+            return str(exc)
+        executor = found.get(name)
+        if executor is None:
+            return f"no API profile for {name} in {executor_config_path()}"
+        problem = executor.unavailable() or (executor.probe() if online else None)
+        return problem or executor.profile.key_warning()
+    return check
+
+
+def executor_config_path() -> str:
+    from tar_lab.integrations.api.config import config_path
+
+    return str(config_path())
+
+
 def _tex() -> str | None:
     from tar_lab.tools.tex import select_engine
 
@@ -107,9 +129,11 @@ def _arxiv_texlive() -> str | None:
 
 
 def requirements(executors: Iterable[str] = ("codex",),
-                 roles_on: Mapping[str, frozenset[str]] | None = None) -> list[Requirement]:
+                 roles_on: Mapping[str, frozenset[str]] | None = None, *,
+                 online: bool = False) -> list[Requirement]:
     """What the configured executors and the stages need. ``roles_on`` maps an executor to the
-    roles that run on it (default: every role)."""
+    roles that run on it (default: every role). ``online`` also sends one minimal request to
+    each API model."""
     on = roles_on or {}
     reqs = [Requirement("git", ALL_ROLES, _which("git"),
                         "install git (workspace snapshots need it)")]
@@ -122,6 +146,11 @@ def requirements(executors: Iterable[str] = ("codex",),
                                 "install Devin and run `devin auth login`, set "
                                 "TARLAB_DEVIN_BIN, or move its tier to codex with "
                                 "TARLAB_TIERS=high=codex"))
+    for name in sorted(n for n in used if n == "api" or n.startswith("api:")):
+        reqs.append(Requirement(f"API model {name}", on.get(name, ALL_ROLES),
+                                _api(name, online),
+                                "define the profile in models.toml with base_url, model, "
+                                "price and key_env/key_file, and set its key"))
     reqs += [
         Requirement("TeX Live (latexmk, pdflatex)", PAPER_ROLES, _tex,
                     "install TeX Live into ../.tools/texlive (README) or put latexmk and "

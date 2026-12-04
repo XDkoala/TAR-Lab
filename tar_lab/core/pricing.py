@@ -1,4 +1,7 @@
-"""API list prices, used to express subscription usage as an equivalent dollar estimate."""
+"""API list prices, used to express subscription usage as an equivalent dollar estimate.
+
+Models served through an API profile (``tar_lab.integrations.api``) are priced from
+``models.toml``, converted to dollars there; those prices take precedence."""
 
 from __future__ import annotations
 
@@ -24,7 +27,7 @@ PRICES: dict[str, tuple[float, float, float]] = {
 
 def estimate_usd(model: str, usage: Usage) -> float | None:
     """Dollar estimate of ``usage``; ``input_tokens`` includes the cached ones."""
-    price = PRICES.get(model)
+    price = configured_price(model) or PRICES.get(model)
     if price is None:
         return None
     fresh = max(0, usage.input_tokens - usage.cached_input_tokens)
@@ -32,10 +35,18 @@ def estimate_usd(model: str, usage: Usage) -> float | None:
             + usage.output_tokens * price[2]) / 1e6
 
 
+def configured_price(model: str) -> tuple[float, float, float] | None:
+    from tar_lab.integrations.api.config import cached
+
+    p = cached().price_for(model)
+    return None if p is None else (p.input, p.cached_input, p.output)
+
+
 @dataclass(frozen=True)
 class Spend:
     usd: float
-    unpriced: tuple[str, ...]  # orders whose model has no known price, counted as $0
+    # Orders (ids) and main-agent calls (``main:<model>``) without a known price, counted $0.
+    unpriced: tuple[str, ...]
     compute_usd: float = 0.0  # rented compute (cloud GPUs), included in ``usd``
 
 
@@ -62,6 +73,10 @@ def project_spend(events: Iterable[Event], orders: Mapping[str, OrderState],
     for e in events:
         if e.kind in MAIN_AGENT_USAGE and "usage" in e.payload:
             model = e.payload.get("model") or main_model  # older events name no model
-            usd += estimate_usd(model, Usage(**e.payload["usage"])) or 0.0
+            usage = Usage(**e.payload["usage"])
+            cost = estimate_usd(model, usage)
+            if cost is None and usage.total_tokens and f"main:{model}" not in unpriced:
+                unpriced.append(f"main:{model}")
+            usd += cost or 0.0
     compute = compute_spend(events, now or datetime.now(UTC))
     return Spend(usd + compute, tuple(unpriced), compute)

@@ -8,7 +8,7 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,10 +20,8 @@ from .agents.main_agent import JsonModel, MainAgent, Question
 from .core.charter import Charter
 from .core.ledger import Ledger, OrderState
 from .core.machine import describe
-from .core.workorder import Executor, Limits, McpServer, WorkOrder
-from .integrations.ai_scientist import AIScientistEngine, AIScientistExecutor, load_run
-from .integrations.cli_agents.codex import CodexExecutor, find_codex
-from .integrations.cli_agents.devin import DevinExecutor, find_devin
+from .core.workorder import Limits, McpServer, WorkOrder
+from .integrations.ai_scientist import load_run
 from .integrations.undermind import (
     FileTokenStorage,
     LoginRequiredError,
@@ -32,6 +30,7 @@ from .integrations.undermind import (
     UndermindSettings,
 )
 from .integrations.undermind.proxy import create_project_workspace, run_stdio
+from .orchestration import executors as registry
 from .orchestration import service
 from .orchestration.kernel import Kernel, McpHook, Project
 from .orchestration.lab import Lab, question_text
@@ -115,33 +114,12 @@ def _engine_summary(run_dir: Path) -> int:
     return 0 if summary.completed else 1
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _engine(name: str, *, pipeline: bool = False) -> AIScientistEngine:
-    """The engines run natively: agents launch through a locally built headless CLI
-    (``.tools/headless``) and find ``codex`` on ``PATH``."""
-    workspace = REPO_ROOT.parent
-    runs = Path(os.environ.get("TARLAB_RUNS_DIR") or workspace / "runs")
-    headless = workspace / ".tools" / "headless" / "dist" / "cli.js"
-    try:
-        tools = {"codex": Path(find_codex())}
-    except FileNotFoundError:
-        tools = {}
-    return AIScientistEngine(REPO_ROOT / "engines" / name, runs, workspace / ".tools" / "node",
-                             headless if headless.is_file() else None, tools, pipeline)
-
-
-def _executors() -> dict[str, Executor]:
-    codex = CodexExecutor()
-    return {
-        "codex": codex,
-        "devin": DevinExecutor(),
-        "ai-scientist": AIScientistExecutor(_engine("ai-scientist-v3"), model=codex.model),
-        "ai-scientist-original": AIScientistExecutor(
-            _engine("ai-scientist-v3-original", pipeline=True), name="ai-scientist-original",
-            model=codex.model),
-    }
+# Kept as module names: tests and older scripts import them from here.
+_executors = registry.build
+_fallbacks = registry.fallbacks
+_tiers = registry.tiers
+_main_executor = registry.main_executor
+_dispatcher_executor = registry.dispatcher_executor
 
 
 def _print_attention(kind: str, state: OrderState) -> None:
@@ -179,70 +157,6 @@ def _kernel(root: Path) -> Kernel:
     ledger = Ledger(project.ledger_path)
     return Kernel(project, ledger, _executors(), on_attention=_print_attention,
                   mcp_for=_mcp_hook(ledger), fallbacks=_fallbacks())
-
-
-def _fallbacks() -> dict[str, str]:
-    """``TARLAB_FALLBACK=codex=devin,devin=codex``: executor to use when one is out of quota.
-    Default ``devin=codex``: Devin's weekly quota is the scarce one and Codex bills nothing
-    extra; ``codex=devin`` stays off because Devin charges extra usage beyond its plan. Set
-    ``TARLAB_FALLBACK=none`` to wait for quotas to reset instead."""
-    raw = os.environ.get("TARLAB_FALLBACK", "devin=codex")
-    pairs = (item.split("=", 1) for item in raw.split(","))
-    return {a.strip(): b.strip() for a, *rest in pairs for b in rest if a.strip() and b.strip()}
-
-
-DEFAULT_TIERS = {"high": "devin", "medium": "codex", "low": "codex"}
-
-
-def _tiers(executors: Mapping[str, object]) -> dict[str, str]:
-    """Executor per difficulty tier: high-tier roles (designer, reviewer) on Devin, the rest
-    on Codex. ``TARLAB_TIERS=high=codex`` overrides; without a Devin CLI, high falls back to
-    Codex with a warning."""
-    tiers = dict(DEFAULT_TIERS)
-    for item in os.environ.get("TARLAB_TIERS", "").split(","):
-        tier, _, name = item.partition("=")
-        if tier.strip() in tiers and name.strip():
-            tiers[tier.strip()] = name.strip()
-    for tier, name in tiers.items():
-        if name not in executors:
-            raise SystemExit(f"TARLAB_TIERS: unknown executor {name!r} for tier {tier}")
-    if "devin" in tiers.values():
-        try:
-            find_devin()
-        except FileNotFoundError:
-            print("Warning: devin CLI not found (set TARLAB_DEVIN_BIN); high-tier roles run on "
-                  "codex.", file=sys.stderr)
-            tiers = {t: "codex" if n == "devin" else n for t, n in tiers.items()}
-    return tiers
-
-
-def _main_executor(executors: Mapping[str, object]) -> str:
-    """The main agent talks with the user (intake questions, charter, approvals, replies), so
-    it runs on Devin by default. ``TARLAB_MAIN=codex`` overrides; without a Devin CLI it falls
-    back to Codex with a warning."""
-    name = os.environ.get("TARLAB_MAIN", "").strip() or "devin"
-    if not callable(getattr(executors.get(name), "ask", None)):
-        raise SystemExit(f"TARLAB_MAIN: {name!r} cannot run the main agent (use devin or codex)")
-    if name == "devin":
-        try:
-            find_devin()
-        except FileNotFoundError:
-            print("Warning: devin CLI not found (set TARLAB_DEVIN_BIN); the main agent runs on "
-                  "codex.", file=sys.stderr)
-            return "codex"
-    return name
-
-
-def _dispatcher_executor(executors: Mapping[str, object], main: str) -> str | None:
-    """Routine wake-ups (routine orders finished cleanly) go to a cheaper second main agent,
-    Codex by default. ``TARLAB_DISPATCHER=none`` sends everything to the main agent."""
-    name = os.environ.get("TARLAB_DISPATCHER", "").strip() or "codex"
-    if name == "none" or name == main:
-        return None
-    if not callable(getattr(executors.get(name), "ask", None)):
-        raise SystemExit(f"TARLAB_DISPATCHER: {name!r} cannot run the dispatcher "
-                         "(use codex, devin or none)")
-    return name
 
 
 def _lab(root: Path) -> Lab:
@@ -563,8 +477,10 @@ def build_parser() -> argparse.ArgumentParser:
                             help="make one minimal request per source")
     lit_status.add_argument("--json", action="store_true")
 
-    groups.add_parser("doctor", help="check the host tools every stage needs (git, agent "
-                      "CLIs, TeX Live, poppler, figures environment, ...)")
+    doctor = groups.add_parser("doctor", help="check the host tools every stage needs (git, "
+                               "agent CLIs, API models, TeX Live, poppler, figures, ...)")
+    doctor.add_argument("--online", action="store_true",
+                        help="also send one minimal request to each API model")
     dv = groups.add_parser("devin", help="Devin CLI (high-tier executor)").add_subparsers(
         dest="command", required=True)
     dv_usage = dv.add_parser("usage", help="plan quota left (reads the interactive /usage "
@@ -813,11 +729,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .core import preflight
         from .orchestration.lab import ROLES
 
-        tiers = _tiers(_executors())
-        roles_on: dict[str, frozenset[str]] = {"codex": preflight.ALL_ROLES}  # main agent
+        executors = _executors()
+        tiers = _tiers(executors)
+        main_agent = _main_executor(executors)
+        dispatcher = _dispatcher_executor(executors, main_agent)
+        roles_on: dict[str, frozenset[str]] = {}
         for role, card in ROLES.items():
             roles_on[tiers[card.tier]] = roles_on.get(tiers[card.tier], frozenset()) | {role}
-        findings = preflight.run(preflight.requirements(roles_on, roles_on))
+        for agent in filter(None, (main_agent, dispatcher)):
+            roles_on[agent] = preflight.ALL_ROLES  # the main agents decide for every stage
+        findings = preflight.run(preflight.requirements(roles_on, roles_on, online=args.online))
+        print(f"Main agent: {main_agent}; dispatcher: {dispatcher or 'none'}")
         print(f"Tiers: {', '.join(f'{t}={n}' for t, n in tiers.items())}")
         print("\n".join(f.line() for f in findings))
         return 1 if preflight.blocking(findings) else 0

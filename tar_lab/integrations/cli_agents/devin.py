@@ -89,6 +89,13 @@ class DevinExecutor:
     name: str = "devin"
     supports_resume: bool = True
 
+    def unavailable(self) -> str | None:
+        try:
+            self.binary or find_devin()
+        except FileNotFoundError as exc:
+            return str(exc)
+        return None
+
     def command(self, attempt: Attempt, prompt: Path, export: Path) -> list[str]:
         cmd = [self.binary or find_devin(), "-p", "--prompt-file", str(prompt),
                "--model", self.model, "--permission-mode", "dangerous",

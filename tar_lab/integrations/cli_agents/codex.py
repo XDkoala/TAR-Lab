@@ -60,6 +60,13 @@ class CodexExecutor:
     name: str = "codex"
     supports_resume: bool = True
 
+    def unavailable(self) -> str | None:
+        try:
+            self.binary or find_codex()
+        except FileNotFoundError as exc:
+            return str(exc)
+        return None
+
     def command(self, attempt: Attempt, schema: Path, last_message: Path) -> list[str]:
         cmd = [self.binary or find_codex(), "exec"]
         if attempt.resume_session:
