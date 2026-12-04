@@ -158,6 +158,15 @@ Debian 将 /usr/share/texmf/web2c/texmf.cnf 链接至 /usr/share/texlive/texmf-d
 - **剩余风险**：ccfddl 由社区维护，可能有错或滞后，只覆盖会议；期刊只覆盖模板索引里的几种。索引里的页数和匿名规则要和 `SOURCE.md` 同步维护。Paper Copilot 的数据没有声明许可证，只在运行时下载、不随仓库分发；各会议公开的字段不同。OpenReview 登录取审稿正文的代码只用模拟响应测过，没有账号实测。TF-IDF 相似度比较粗，会混进只是用词相近的论文。云 GPU 只有接口：没有服务商适配器，工单也还不能申请算力，`machine.describe` 仍告诉 agent 只有本机。
 - **回退**：`git revert` 本次提交；`~/.cache/tar-lab/data/` 可以直接删除。
 
+## FIX-010 只用 API 模型真跑到选题审批，含一次中断（2026-12-04）
+
+- **类别**：验收运行（§15 完整验收第 1–3 条，第一版硬性门槛 6 的前半段），运行中发现一处平台缺陷。
+- **设置**：项目目录 `projects/v1-api-b-world-model`，需求沿用项目 B 原题，预算 $10、期限 24 小时（立项问题由开发者代答）。`TARLAB_MAIN=api`、`TARLAB_TIERS=high=api,medium=api,low=api`、`TARLAB_DISPATCHER=none`、`TARLAB_FALLBACK=none`，Codex、Devin 都设为不可用，只有 OpenAI `gpt-6.2-sol`（Responses 接口）一个档案。经 C4 的接口（`projects.create/advance/answer/confirm/run`）驱动。
+- **过程**：立项提问 3 个 → 回答 → 立项书确认 → 调研。调研工单跑到第 2 分钟时 `kill -9` 运行进程；工单子进程随之因管道断开退出。重启后内核记 `order.interrupted`（找回了第 1 次尝试的用量），从工作区现状开第 2 次尝试并完成。之后主 Agent 并行派出候选选题设计和一次 Undermind 深搜，再并行派出选题审稿和“各组确实执行不同计算”的工程核查，最后写选题报告并发起选题审批（`q168-1`），停在审批点。
+- **结果**：6 张工单全部由 `api` 执行，各完成一次，没有重复；主 Agent 调用 8 次，都记了模型名和用量；总花费 $1.36（没有未定价的调用）；用时约 40 分钟。用真实密钥值在项目目录和运行日志里检索，0 处命中。
+- **发现的缺陷**：`TARLAB_CODEX_BIN`/`TARLAB_DEVIN_BIN` 指向不存在的文件时，平台仍认为该 CLI 可用。已修复（7adc618）并有测试。
+- **没有覆盖的**：不是干净容器（本机装有 TeX Live，所以 C6 的降级只由测试覆盖）；本机 NVIDIA 驱动版本不匹配，平台检测不到 GPU，主 Agent 因此在方案里加了 CPU 回退；一次邮件通知因 SSL 握手失败没发出（`notify.failed`，之后的通知正常），属于外部偶发问题，平台已按设计记录并继续运行。
+
 ## 自动修复能力的建设顺序
 
 1. 先让错误可复现、可分类，并有明确的输入输出约定。
