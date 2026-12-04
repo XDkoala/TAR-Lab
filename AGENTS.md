@@ -19,3 +19,6 @@
 - Executors are built in `tar_lab/orchestration/executors.py` (not `cli.py`); front ends other than the terminal use
   `tar_lab/orchestration/projects.py`. Tests of API models use the local fake service in `tests/fake_openai.py`, never
   the network.
+- TAR-Lab is the owner's independent personal project. Do not shape it around the Huawei ICT competition or any
+  copy derived from it; competition requirements are handled in that copy's own repository. Requirements here
+  (e.g. `docs/requirements.md` §15) are driven by TAR-Lab's own needs only.
