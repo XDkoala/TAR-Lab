@@ -155,6 +155,7 @@ tarlab status projects/<项目> --json
 - **额度用完**：某个执行者报额度不足或限流时，它的工单暂停 30 分钟后自动重试；主 Agent 也按同样的 `TARLAB_FALLBACK` 切换（Devin 用完时由 Codex 接着决策），每次调用用的模型记在账本里，花费按各自的价格算。默认 `TARLAB_FALLBACK=devin=codex`：Devin 额度用完时，工单改由 Codex 接着做（账本里记录切换）。`codex=devin` 默认不开，因为 Devin 超出套餐额度后另外收费。设成 `TARLAB_FALLBACK=none` 则一律等额度恢复。`tarlab devin usage` 显示 Devin 套餐额度还剩多少（读取交互界面的 `/usage` 面板，不调用模型）。
 - **运行环境预检**：`tarlab doctor` 检查每个阶段需要的宿主工具（git、Codex/Devin CLI 及登录状态、API 模型档案、TeX Live、poppler、绘图环境，以及可选的 Graphviz 和 arXiv 用的 TeX Live 2025）。项目运行时也会先检查一遍，缺项立即通知；派发某个阶段的工单前再查这个阶段需要的工具，缺了就拒绝该工单并说明缺什么、怎么装，其他阶段照常进行。
 
+- **状态放在哪里（服务器、容器）**：项目的全部状态（账本、工单、尝试记录、快照、工作区）都在项目目录里，位置由你指定（`tarlab new <目录>` 或 `projects.create(root, ...)`）。平台自己的其余文件都跟随 XDG 变量：配置（`models.toml`、`literature.env`、`compute.toml`、Undermind 凭据）在 `XDG_CONFIG_HOME`，缓存（文献、引用核验、会场数据、Matplotlib）在 `XDG_CACHE_HOME`，限速器和终端历史在 `XDG_STATE_HOME`。在容器里运行时，把项目目录和这三个变量都指到持久存储上，就不会往 `$HOME` 写任何东西（有测试覆盖）；变量要在进程启动前设好。进程被杀或机器重启后，对同一个项目目录重新运行 `tarlab run`（或 `projects.run(root)`）就从账本续跑：已完成的工单不会重做，中断的工单按执行者的方式续接或重做（API 工单从工作区现状重做）。
 - **程序调用接口**：`tar_lab/orchestration/projects.py` 提供不经过终端界面的项目操作：`create`（新建项目并提交想法）、`advance`（让主 Agent 写立项问题或起草立项书）、`intake`/`pending`（待回答的问题和待确认的立项书）、`answer`（立项问题和运行中的提问、审批都用它）、`confirm`/`reject`（确认或驳回立项书；驳回时附意见就按意见重写，不附就重新提问）、`say`、`status`、`events`（某个序号之后的账本事件）、`pause`/`stop`/`resume` 和 `run`（驱动项目，立项阶段也会等待回答）。返回值都能直接序列化成 JSON。立项是事件驱动的：问题写进账本就返回，回答是下一次调用；进程重启后从账本接着走。终端里的 `tarlab new` 和交互界面用的是同一套步骤。
 
 ## 平台命令

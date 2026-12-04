@@ -8,6 +8,7 @@ reopened at any time while ``tarlab run`` keeps working in the background.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -71,7 +72,8 @@ HISTORY_ITEMS = 12
 
 
 def _history_file() -> History:
-    path = Path.home() / ".local" / "state" / "tar-lab" / "history"
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    path = Path(base) / "tar-lab" / "history"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         return FileHistory(str(path))

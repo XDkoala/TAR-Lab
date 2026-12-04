@@ -150,6 +150,18 @@ def test_p0_acceptance_api_model_from_idea_to_first_order(tmp_path: Path,
     json.dumps(status)  # everything the interface returns is JSON
 
 
+def test_state_stays_in_the_given_directories(tmp_path: Path, api_only: FakeOpenAI,
+                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """§15 C7: with the XDG directories pointed at persistent storage, nothing lands in $HOME."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for var in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"):
+        monkeypatch.setenv(var, str(tmp_path / "persistent" / var.lower()))
+    test_p0_acceptance_api_model_from_idea_to_first_order(tmp_path, api_only)
+    assert list(home.rglob("*")) == []
+
+
 def test_interface_routes_answers_and_rejects_bad_calls(tmp_path: Path,
                                                         api_only: FakeOpenAI) -> None:
     root = tmp_path / "proj"
