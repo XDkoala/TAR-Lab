@@ -90,6 +90,12 @@ def test_policy_rules(tmp_path: Path) -> None:
         with pytest.raises(PermissionError, match=reason):
             policy.command(line)
     assert policy.command("ls /tmp/x")
+    assert policy.command(f"{sys.executable} -m tar_lab.cli baselines check")
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    assert policy.command(".venv/bin/python3 run.py")
+    for line in (f"{sys.executable} script.py", "/usr/bin/python3 -c 1"):
+        with pytest.raises(PermissionError, match="outside the workspace"):
+            policy.command(line)
     with pytest.raises(PermissionError):
         policy.path("../x")
 
@@ -242,3 +248,49 @@ def test_key_from_dotenv_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     raw = tmp_path / "key"
     raw.write_text(KEY + "\n")
     assert Profile("p", "u", "m", key_file=str(raw)).api_key() == KEY
+
+
+RESPONSES = 'wire = "responses"\njson_mode = "json_schema"'
+
+
+def test_responses_wire_ask_uses_text_format_and_chains(tmp_path: Path) -> None:
+    from tests.fake_openai import response
+
+    schema = {"type": "object", "additionalProperties": False, "required": ["questions"],
+              "properties": {"questions": {"type": "array", "items": {"type": "string"}}}}
+    with FakeOpenAI([response("r1", "not json"),
+                     response("r2", '{"questions": ["Budget?"]}')]).running() as fake:
+        answer, usage = _executor(tmp_path, fake.url, RESPONSES).ask(
+            "Ask.", schema, cwd=tmp_path, log_dir=tmp_path / "log")
+    assert answer == {"questions": ["Budget?"]} and usage == Usage(200, 40, 20)
+    first, second = (r["body"] for r in fake.requests)
+    assert fake.requests[0]["path"] == "/v1/responses"
+    assert first["text"]["format"] == {"type": "json_schema", "name": "answer",
+                                       "schema": schema, "strict": True}
+    assert "previous_response_id" not in first and second["previous_response_id"] == "r1"
+    assert len(second["input"]) == 1 and "not valid" in second["input"][0]["content"]
+
+
+def test_responses_wire_runs_the_tool_loop(tmp_path: Path) -> None:
+    from tests.fake_openai import response
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    report = {"status": "done", "summary": "ok", "deliverables": ["a.txt"], "sources": []}
+    script = [response("r1", calls=[("c1", "write_file", {"path": "a.txt", "content": "x"}),
+                                    ("c2", "run_command", {"command": "curl x"})]),
+              response("r2", calls=[("c3", "submit_report", report)])]
+    with FakeOpenAI(script).running() as fake:
+        ex = _executor(tmp_path, fake.url, RESPONSES)
+        result = ex.run(Attempt(_order(), 1, ws, tmp_path / "attempt", 60.0),
+                        lambda _k, _p: None)
+    assert result.status == "done" and (ws / "a.txt").read_text() == "x"
+    assert result.usage == Usage(200, 40, 20)
+    first, second = (r["body"] for r in fake.requests)
+    tool = next(t for t in first["tools"] if t["name"] == "read_file")
+    assert tool["type"] == "function" and tool["strict"] is False
+    assert second["previous_response_id"] == "r1"
+    outputs = {i["call_id"]: i["output"] for i in second["input"]
+               if i.get("type") == "function_call_output"}
+    assert outputs["c1"].startswith("Wrote") and outputs["c2"].startswith("Denied")
+    assert secret_free(tmp_path / "attempt") == []

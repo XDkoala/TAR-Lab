@@ -3,7 +3,9 @@
 Commands run without a shell (no pipes, redirections or ``&&``), so the program and its
 arguments are what gets checked:
 
-- the program must be on the allow list (defaults below plus ``[policy] allow``);
+- the program must be on the allow list (defaults below plus ``[policy] allow``); one given
+  by path must lie inside the workspace (e.g. ``.venv/bin/python``), except the platform's
+  own Python running its CLI (``<python> -m tar_lab.cli ...``), which the role guides use;
 - the command line must not match a deny pattern (defaults plus ``[policy] deny``);
 - absolute or ``..`` paths in arguments must stay inside the workspace (``/tmp`` and
   ``/dev/null`` excepted), and nothing may touch ``.git``.
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -76,6 +79,11 @@ class Policy:
         program = Path(argv[0]).name
         if program not in self.allow:
             raise PermissionError(f"`{program}` is not on the allowed command list")
+        if "/" in argv[0]:
+            platform_cli = (Path(argv[0]).resolve() == Path(sys.executable).resolve()
+                            and argv[1:3] == ["-m", "tar_lab.cli"])
+            if not platform_cli:
+                self.path(argv[0])
         normalized = " ".join([program, *argv[1:]])
         for pattern in self._deny:
             if pattern.search(normalized):

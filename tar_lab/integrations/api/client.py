@@ -27,22 +27,12 @@ class ApiError(RuntimeError):
     exhausted quota (``process.quota_error``)."""
 
 
-def chat(profile: Profile, messages: Sequence[dict[str, Any]], *,
-         tools: Sequence[dict[str, Any]] | None = None,
-         response_format: dict[str, Any] | None = None,
-         timeout: float | None = None,
-         sleep: Any = time.sleep) -> tuple[dict[str, Any], Usage]:
-    """The assistant message of one completion, and its token usage."""
+def post(profile: Profile, path: str, body: dict[str, Any], *,
+         timeout: float | None = None, sleep: Any = time.sleep) -> dict[str, Any]:
+    """POST ``body`` to ``<base_url>/<path>`` and return the JSON reply, retrying rate limits,
+    server errors and dropped connections."""
     key = profile.api_key()
-    body: dict[str, Any] = {"model": profile.model, "messages": list(messages),
-                            **profile.extra_body}
-    if tools:
-        body["tools"] = list(tools)
-    if response_format:
-        body["response_format"] = response_format
-    if profile.max_output_tokens:
-        body["max_tokens"] = profile.max_output_tokens
-    url = f"{profile.base_url}/chat/completions"
+    url = f"{profile.base_url}/{path}"
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     limit = min(timeout or profile.request_timeout, profile.request_timeout)
     last = ""
@@ -59,11 +49,9 @@ def chat(profile: Profile, messages: Sequence[dict[str, Any]], *,
             continue
         if response.status_code == 200:
             data = response.json()
-            try:
-                message = data["choices"][0]["message"]
-            except (KeyError, IndexError, TypeError) as exc:
-                raise ApiError(_scrub(f"malformed response: {str(data)[:500]}", key)) from exc
-            return message, usage_of(data.get("usage") or {})
+            if not isinstance(data, dict):
+                raise ApiError(_scrub(f"malformed response: {str(data)[:500]}", key))
+            return data
         last = f"HTTP {response.status_code}: {response.text[:500]}"
         if response.status_code not in RETRY_STATUSES or attempt == len(backoff):
             break
@@ -73,9 +61,35 @@ def chat(profile: Profile, messages: Sequence[dict[str, Any]], *,
     raise ApiError(_scrub(f"{profile.executor} ({profile.model}): {last}", key))
 
 
+def chat(profile: Profile, messages: Sequence[dict[str, Any]], *,
+         tools: Sequence[dict[str, Any]] | None = None,
+         response_format: dict[str, Any] | None = None,
+         timeout: float | None = None,
+         sleep: Any = time.sleep) -> tuple[dict[str, Any], Usage]:
+    """The assistant message of one Chat Completions call, and its token usage."""
+    body: dict[str, Any] = {"model": profile.model, "messages": list(messages),
+                            **profile.extra_body}
+    if tools:
+        body["tools"] = list(tools)
+    if response_format:
+        body["response_format"] = response_format
+    if profile.max_output_tokens:
+        body["max_tokens"] = profile.max_output_tokens
+    data = post(profile, "chat/completions", body, timeout=timeout, sleep=sleep)
+    try:
+        message = data["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ApiError(f"malformed response: {str(data)[:500]}") from exc
+    return message, usage_of(data.get("usage") or {})
+
+
 def usage_of(u: dict[str, Any]) -> Usage:
-    """OpenAI's ``prompt_tokens_details.cached_tokens`` or DeepSeek's
-    ``prompt_cache_hit_tokens``."""
+    """Chat Completions (``prompt_tokens``; cached in OpenAI's ``prompt_tokens_details`` or
+    DeepSeek's ``prompt_cache_hit_tokens``) or Responses (``input_tokens``)."""
+    if "input_tokens" in u:
+        return Usage(int(u.get("input_tokens", 0)),
+                     int((u.get("input_tokens_details") or {}).get("cached_tokens", 0) or 0),
+                     int(u.get("output_tokens", 0)))
     cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
     if cached is None:
         cached = u.get("prompt_cache_hit_tokens", 0)

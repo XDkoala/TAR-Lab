@@ -32,8 +32,9 @@ import jsonschema
 from tar_lab.core.workorder import RESULT_SCHEMA, Usage
 from tar_lab.integrations.cli_agents.devin import extract_report
 
-from .client import ApiError, chat
+from .client import ApiError
 from .config import ApiConfig, Profile
+from .conversation import ToolCall, open_conversation
 from .policy import Policy
 
 MAX_TOOL_OUTPUT = 20_000
@@ -43,9 +44,8 @@ SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", re.IGNORECASE)
 
 def _fn(name: str, description: str, properties: dict[str, Any],
         required: list[str]) -> dict[str, Any]:
-    return {"type": "function", "function": {
-        "name": name, "description": description,
-        "parameters": {"type": "object", "properties": properties, "required": required}}}
+    return {"name": name, "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required}}
 
 
 _S = {"type": "string"}
@@ -97,56 +97,57 @@ class Loop:
         return self.timeout - (time.monotonic() - self.start)
 
     async def run(self, prompt: str) -> int:
-        messages: list[dict[str, Any]] = [{"role": "user", "content": prompt + TOOLS_NOTE}]
-        self._log("transcript.jsonl", messages[0])
+        conversation = open_conversation(self.profile)
+        conversation.user(prompt + TOOLS_NOTE)
+        self._log("transcript.jsonl", {"role": "user", "content": prompt + TOOLS_NOTE})
         tools = [*BUILTIN_TOOLS, *self.mcp_tools]
         half_noted = late_noted = False
         nudges = 0
+
+        def note(text: str) -> None:
+            conversation.user(f"[TAR-Lab] {text}")
+            self._log("transcript.jsonl", {"role": "user", "content": f"[TAR-Lab] {text}"})
+
         for _step in range(self.profile.max_steps):
             elapsed = time.monotonic() - self.start
             if not half_noted and elapsed >= self.timeout / 2:
                 half_noted = True
-                messages.append(_note("Half of the wall time is used. Prioritize a working "
-                                      "deliverable; drop polishing."))
+                note("Half of the wall time is used. Prioritize a working deliverable; drop "
+                     "polishing.")
             if not late_noted and self.remaining() < max(60.0, self.timeout * 0.1):
                 late_noted = True
-                messages.append(_note("Time is almost up: save your work and call "
-                                      "`submit_report` now."))
+                note("Time is almost up: save your work and call `submit_report` now.")
             try:
-                message, usage = await anyio.to_thread.run_sync(
-                    lambda: chat(self.profile, messages, tools=tools,
-                                 timeout=max(30.0, self.remaining())))
+                turn = await anyio.to_thread.run_sync(
+                    lambda: conversation.send(tools=tools, timeout=max(30.0, self.remaining())))
             except ApiError as exc:
                 print(str(exc), file=sys.stderr, flush=True)
                 return 1
-            self.usage = self.usage + usage
+            self.usage = self.usage + turn.usage
             (self.attempt_dir / "usage.json").write_text(json.dumps(asdict(self.usage)))
             self._say({"type": "usage", "usage": asdict(self.usage)})
-            reply: dict[str, Any] = {"role": "assistant", "content": message.get("content") or ""}
-            calls = message.get("tool_calls") or []
-            if calls:
-                reply["tool_calls"] = calls
-            messages.append(reply)
-            self._log("transcript.jsonl", reply)
-            if not calls:
-                report = extract_report(reply["content"])
+            self._log("transcript.jsonl", {"role": "assistant", "content": turn.text,
+                                           "tool_calls": [asdict(c) for c in turn.calls]})
+            if not turn.calls:
+                report = extract_report(turn.text)
                 if report is not None and self._finish(report) is None:
                     return 0
                 nudges += 1
                 if nudges > MAX_NUDGES:
                     print("the model stopped without a report", file=sys.stderr, flush=True)
                     return 1
-                messages.append(_note("Continue with tool calls, or call `submit_report` "
-                                      "if the work order is finished."))
+                note("Continue with tool calls, or call `submit_report` if the work order is "
+                     "finished.")
                 continue
-            for call in calls:
-                output, done = await self._call(call)
-                tool_msg = {"role": "tool", "tool_call_id": call.get("id", ""),
-                            "content": output}
-                messages.append(tool_msg)
-                self._log("transcript.jsonl", tool_msg)
-                if done:
-                    return 0
+            done = False
+            for call in turn.calls:
+                output, finished = await self._call(call)
+                conversation.tool_result(call, output)
+                self._log("transcript.jsonl", {"role": "tool", "call_id": call.id,
+                                               "content": output})
+                done = done or finished
+            if done:
+                return 0
         print(f"step limit ({self.profile.max_steps}) reached without a report",
               file=sys.stderr, flush=True)
         return 1
@@ -160,12 +161,11 @@ class Loop:
             json.dumps(report, ensure_ascii=False))
         return None
 
-    async def _call(self, call: dict[str, Any]) -> tuple[str, bool]:
-        fn = call.get("function") or {}
-        name = str(fn.get("name", ""))
+    async def _call(self, call: ToolCall) -> tuple[str, bool]:
+        name = call.name
         record: dict[str, Any] = {"ts": time.time(), "tool": name}
         try:
-            args = json.loads(fn.get("arguments") or "{}")
+            args = json.loads(call.arguments or "{}")
             if not isinstance(args, dict):
                 raise TypeError("arguments must be a JSON object")
         except (TypeError, ValueError) as exc:
@@ -248,10 +248,6 @@ class Loop:
 
 def _text(data: Any) -> str:
     return data.decode(errors="replace") if isinstance(data, bytes) else (data or "")
-
-
-def _note(text: str) -> dict[str, Any]:
-    return {"role": "user", "content": f"[TAR-Lab] {text}"}
 
 
 def _truncate(text: str) -> str:

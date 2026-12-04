@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -91,3 +91,17 @@ price = {{ input = 2.0, cached_input = 1.0, output = 4.0, currency = "CNY" }}
 def secret_free(root: Path) -> list[Path]:
     """Files under ``root`` that contain the test key."""
     return [p for p in root.rglob("*") if p.is_file() and KEY.encode() in p.read_bytes()]
+
+
+def response(rid: str, text: str = "", calls: Sequence[tuple[str, str, dict[str, Any]]] = (),
+             prompt: int = 100, cached: int = 20, completion: int = 10) -> dict[str, Any]:
+    """A Responses API reply; ``calls`` are ``(call_id, name, arguments)``."""
+    output: list[dict[str, Any]] = [{"type": "reasoning", "id": f"rs_{rid}", "summary": []}]
+    if text:
+        output.append({"type": "message", "role": "assistant",
+                       "content": [{"type": "output_text", "text": text}]})
+    output += [{"type": "function_call", "call_id": cid, "name": name,
+                "arguments": json.dumps(args)} for cid, name, args in calls]
+    return {"id": rid, "status": "completed", "output": output,
+            "usage": {"input_tokens": prompt, "output_tokens": completion,
+                      "input_tokens_details": {"cached_tokens": cached}}}

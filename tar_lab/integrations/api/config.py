@@ -16,6 +16,7 @@ environment variable (``key_env``) or a ``0600`` file (``key_file``) that holds 
     key_env = "DEEPSEEK_API_KEY"   # or key_file = "~/keys/deepseek" (the key, or a dotenv file)
     price = { input = 4.0, cached_input = 1.0, output = 16.0, currency = "CNY" }  # per 1M tokens
     json_mode = "json_object"   # "json_schema" | "json_object" | "none"
+    wire = "chat"               # "chat" (Chat Completions) | "responses" (OpenAI Responses)
 
     [profiles.cheap]
     base_url = "https://api.deepseek.com/v1"
@@ -41,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 JSON_MODES = ("json_schema", "json_object", "none")
+WIRES = ("chat", "responses")
 
 
 class ApiConfigError(RuntimeError):
@@ -65,6 +67,7 @@ class Profile:
     key_file: str = ""
     price: Price | None = None
     json_mode: str = "json_object"
+    wire: str = "chat"  # "chat" (Chat Completions) or "responses" (OpenAI Responses API)
     max_output_tokens: int | None = None
     request_timeout: float = 600.0
     max_steps: int = 300
@@ -193,6 +196,9 @@ def _profile(name: str, raw: dict[str, Any], rates: dict[str, float]) -> Profile
     mode = str(raw.get("json_mode", "json_object"))
     if mode not in JSON_MODES:
         errors.append(f"json_mode must be one of {', '.join(JSON_MODES)}")
+    wire = str(raw.get("wire", "chat"))
+    if wire not in WIRES:
+        errors.append(f"wire must be one of {', '.join(WIRES)}")
     if not raw.get("key_env") and not raw.get("key_file"):
         errors.append("set key_env or key_file")
     if "api_key" in raw or "key" in raw:
@@ -200,7 +206,7 @@ def _profile(name: str, raw: dict[str, Any], rates: dict[str, float]) -> Profile
     return Profile(
         name=name, base_url=str(raw.get("base_url", "")).rstrip("/"),
         model=str(raw.get("model", "")), key_env=str(raw.get("key_env", "")),
-        key_file=str(raw.get("key_file", "")), price=price, json_mode=mode,
+        key_file=str(raw.get("key_file", "")), price=price, json_mode=mode, wire=wire,
         max_output_tokens=raw.get("max_output_tokens"),
         request_timeout=float(raw.get("request_timeout", 600.0)),
         max_steps=int(raw.get("max_steps", 300)),

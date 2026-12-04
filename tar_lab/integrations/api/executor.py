@@ -14,8 +14,8 @@ from tar_lab.integrations.cli_agents.codex import _read_report
 from tar_lab.integrations.cli_agents.devin import _json_answer
 from tar_lab.integrations.cli_agents.process import run_supervised, tail
 
-from .client import chat
 from .config import ApiConfig, Profile
+from .conversation import open_conversation
 
 
 @dataclass
@@ -100,37 +100,28 @@ class ApiExecutor:
         log_dir.mkdir(parents=True, exist_ok=True)
         text = (f"{prompt}\n\nAnswer with exactly one JSON object that validates against this "
                 f"JSON Schema, and nothing else:\n```json\n{json.dumps(schema)}\n```\n")
-        formats: dict[str, dict[str, Any]] = {
-            "json_schema": {"type": "json_schema",
-                            "json_schema": {"name": "answer", "schema": schema,
-                                            "strict": True}},
-            "json_object": {"type": "json_object"},
-        }
-        fmt = formats.get(self.profile.json_mode)
-        messages: list[dict[str, Any]] = [{"role": "user", "content": text}]
+        conversation = open_conversation(self.profile)
         total, problem = Usage(), ""
-        for turn in (1, 2):
-            (log_dir / f"prompt-{turn}.md").write_text(messages[-1]["content"],
-                                                       encoding="utf-8")
-            message, usage = chat(self.profile, messages, response_format=fmt,
-                                  timeout=timeout)
-            total = total + usage
-            content = message.get("content") or ""
-            (log_dir / f"answer-{turn}.txt").write_text(content, encoding="utf-8")
+        for turn_no in (1, 2):
+            (log_dir / f"prompt-{turn_no}.md").write_text(text, encoding="utf-8")
+            conversation.user(text)
+            turn = conversation.send(schema=schema, timeout=timeout)
+            total = total + turn.usage
+            (log_dir / f"answer-{turn_no}.txt").write_text(turn.text, encoding="utf-8")
             (log_dir / "usage.json").write_text(json.dumps(asdict(total)))
-            answer, problem = _json_answer(content, schema)
+            answer, problem = _json_answer(turn.text, schema)
             if answer is not None:
                 return answer, total
-            messages += [{"role": "assistant", "content": content},
-                         {"role": "user", "content": (
-                             f"Your answer was not valid: {problem}\nReply again with only "
-                             "the JSON object, valid against the schema given before.")}]
+            text = (f"Your answer was not valid: {problem}\nReply again with only the JSON "
+                    "object, valid against the schema given before.")
         raise RuntimeError(f"{self.name} gave no valid JSON answer: {problem}")
 
     def probe(self) -> str | None:
         """One minimal request; None when the service answers."""
         try:
-            chat(self.profile, [{"role": "user", "content": "Reply with: ok"}], timeout=60)
+            conversation = open_conversation(self.profile)
+            conversation.user("Reply with: ok")
+            conversation.send(timeout=60)
         except Exception as exc:  # noqa: BLE001 - reported, not raised
             return str(exc)
         return None
