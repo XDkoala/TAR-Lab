@@ -16,3 +16,6 @@
 - Paper figures/tables run in their own env `../.tools/figures/venv` (`tarlab figures setup`, pinned by
   `tar_lab/figures/requirements.lock`). `tar_lab/figures/runtime/` runs in that env, not the platform's: keep it
   free of `tar_lab` imports, and keep the table helpers in `tarlab_fig.py` stdlib-only (tests import them).
+- Executors are built in `tar_lab/orchestration/executors.py` (not `cli.py`); front ends other than the terminal use
+  `tar_lab/orchestration/projects.py`. Tests of API models use the local fake service in `tests/fake_openai.py`, never
+  the network.

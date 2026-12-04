@@ -12,15 +12,14 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import anyio
 
-from .agents.main_agent import JsonModel, MainAgent, Question
+from .agents.main_agent import Question
 from .core.charter import Charter
-from .core.ledger import Ledger, OrderState
-from .core.machine import describe
-from .core.workorder import Limits, McpServer, WorkOrder
+from .core.ledger import OrderState
+from .core.workorder import Limits, WorkOrder
 from .integrations.ai_scientist import load_run
 from .integrations.undermind import (
     FileTokenStorage,
@@ -31,8 +30,8 @@ from .integrations.undermind import (
 )
 from .integrations.undermind.proxy import create_project_workspace, run_stdio
 from .orchestration import executors as registry
-from .orchestration import service
-from .orchestration.kernel import Kernel, McpHook, Project
+from .orchestration import projects, service
+from .orchestration.kernel import Kernel
 from .orchestration.lab import Lab, question_text
 from .orchestration.notify import NotificationError, default_notifier
 from .tools.tex import build as build_tex
@@ -126,62 +125,23 @@ def _print_attention(kind: str, state: OrderState) -> None:
     print(f"[attention] {state.order.id}: {kind} (status={state.status})", file=sys.stderr)
 
 
-LITERATURE_ROLES = frozenset({"researcher", "designer", "reviewer", "writer"})
-_PROXY_ENV = ("HOME", "PATH", "USER", "LANG", "LC_ALL", "http_proxy", "https_proxy",
-              "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
-
-
-def _mcp_hook(ledger: Ledger) -> McpHook:
-    def mcp_for(order: WorkOrder) -> dict[str, McpServer]:
-        if order.role not in LITERATURE_ROLES:
-            return {}
-        env = {k: v for k, v in os.environ.items()
-               if k in _PROXY_ENV or k.startswith(("TARLAB_UNDERMIND_", "TARLAB_OPENALEX_",
-                                                    "TARLAB_S2_"))
-               or k == "SEMANTIC_SCHOLAR_API_KEY"}
-        scope = ("--ledger", str(ledger.path), "--order", order.id)
-        servers = {}
-        if any(e.kind == "undermind.workspace" for e in ledger.events()):
-            servers["undermind"] = McpServer(
-                sys.executable, ("-m", "tar_lab.cli", "undermind", "serve", *scope), env)
-        servers["literature"] = McpServer(
-            sys.executable, ("-m", "tar_lab.cli", "literature", "serve", *scope), env)
-        return servers
-    return mcp_for
-
-
 def _kernel(root: Path) -> Kernel:
-    project = Project(root)
-    if not project.ledger_path.exists():
-        raise SystemExit(f"{root} is not a TAR-Lab project; run `tarlab project init` first")
-    ledger = Ledger(project.ledger_path)
-    return Kernel(project, ledger, _executors(), on_attention=_print_attention,
-                  mcp_for=_mcp_hook(ledger), fallbacks=_fallbacks())
+    try:
+        return projects.kernel(root, _print_attention)
+    except projects.NotAProject as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def _lab(root: Path) -> Lab:
-    kernel = _kernel(root)
-    main = _main_executor(kernel.executors)
-    machine = describe(kernel.project.root)
-    agent = MainAgent(cast(JsonModel, kernel.executors[main]), kernel.project.root, machine)
-    second = _dispatcher_executor(kernel.executors, main)
-    dispatcher = None if second is None else MainAgent(
-        cast(JsonModel, kernel.executors[second]), kernel.project.root, machine)
-    return Lab(kernel, agent, default_notifier(), tiers=_tiers(kernel.executors),
-               check_requirements=True, dispatcher=dispatcher,
-               venue_brief=_venue_brief, venue_facts=_venue_facts)
+    try:
+        return projects.open_lab(root, _print_attention)
+    except projects.NotAProject as exc:
+        raise SystemExit(str(exc)) from exc
 
 
-def _venue_brief(idea: str, now: datetime) -> str:
-    from .tools import venues
-
-    return venues.intake_brief(idea, now)
-
-
-def _venue_facts(target: str, now: datetime) -> dict[str, Any]:
-    from .tools import venues
-
-    return venues.facts(target, now)
+_mcp_hook = projects.mcp_hook
+_init_project = projects.init_project
+project_json = projects.project_json
 
 
 def _ask(q: Question) -> str:
@@ -199,18 +159,12 @@ def _show_charter(charter: Charter) -> None:
           f"constraints: {charter.constraints}\nrisks: {charter.risk_notes}")
 
 
-def _init_project(root: Path) -> None:
-    project = Project(root)
-    project.init()
-    Ledger(project.ledger_path).close()
-
-
 def _undermind_workspace(lab: Lab, charter: Charter) -> None:
-    try:
-        ws = anyio.run(create_project_workspace, lab.ledger, f"TAR-Lab: {charter.title}")
-        print(f"Undermind workspace: {ws}")
-    except (LoginRequiredError, RuntimeError) as exc:
-        print(f"Warning: no Undermind workspace ({exc}); literature tools are disabled. "
+    workspace, problem = projects.undermind_workspace(lab, charter)
+    if workspace:
+        print(f"Undermind workspace: {workspace}")
+    else:
+        print(f"Warning: no Undermind workspace ({problem}); literature tools are disabled. "
               "Run `tarlab undermind login`, then `tarlab undermind workspace` for this "
               "project.", file=sys.stderr)
 
@@ -223,31 +177,6 @@ def _tui(project: Path | None, lang: str | None = None) -> int:
     main_model = models[_main_executor(executors)]
     return tui_main(project, lab_for=_lab, models=models, main_model=main_model,
                     init=_init_project, after_charter=_undermind_workspace, lang=lang)
-
-
-def project_json(lab: Lab) -> dict[str, Any]:
-    """Machine-readable project state for ``--json`` output."""
-    charter = lab.charter()
-    talk = lab._events("user.message", "pi.message")[-10:]
-    return {
-        "project": str(lab.kernel.project.root),
-        "title": charter.title if charter else None,
-        "status": lab.status() or "active",
-        "spent_usd": round(lab.spend().usd, 4),
-        "budget_usd": charter.budget_usd if charter else None,
-        "charter": charter.to_dict() if charter else None,
-        "orders": {oid: {"role": s.order.role, "executor": s.order.executor,
-                         "status": s.status, "attempts": s.attempts,
-                         "summary": s.result.summary if s.result else None}
-                   for oid, s in lab.ledger.orders().items()},
-        "open_questions": [{"qid": qid, "kind": e.payload.get("kind"),
-                            "text": e.payload.get("text"),
-                            "options": e.payload.get("options", []),
-                            "default": e.payload.get("default")}
-                           for qid, e in lab.questions().items()],
-        "conversation": [{"ts": e.ts, "from": "user" if e.kind == "user.message" else "main",
-                          "text": e.payload["text"]} for e in talk],
-    }
 
 
 EXIT_NO_RUNNER, EXIT_TIMEOUT = 2, 124

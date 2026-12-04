@@ -104,6 +104,36 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+@dataclass(frozen=True)
+class IntakeQuestion:
+    qid: str
+    question: Question
+    answer: str | None
+
+
+@dataclass(frozen=True)
+class IntakeView:
+    """``new`` (no idea yet) -> ``asking`` (the main agent writes questions) -> ``answering``
+    -> ``drafting`` (it writes the charter) -> ``confirming`` -> ``done``."""
+
+    state: Literal["new", "asking", "answering", "drafting", "confirming", "done"]
+    idea: str
+    questions: tuple[IntakeQuestion, ...]
+    draft: Charter | None
+    feedback: tuple[str, ...]
+
+    @property
+    def open(self) -> tuple[IntakeQuestion, ...]:
+        return tuple(q for q in self.questions if q.answer is None)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"state": self.state, "idea": self.idea,
+                "questions": [{"qid": q.qid, **asdict(q.question), "answer": q.answer}
+                              for q in self.questions],
+                "draft": self.draft.to_dict() if self.draft else None,
+                "feedback": list(self.feedback)}
+
+
 @dataclass
 class Lab:
     kernel: Kernel
@@ -161,33 +191,138 @@ class Lab:
 
     # ---- intake and user actions --------------------------------------------------------
 
+    # The intake is event-driven: each model step and each user input is a ledger event, so
+    # any front end (terminal, HTTP, chat) can drive it and a restart continues where it
+    # stopped. ``start`` runs the whole intake in a terminal on top of the same steps.
+
     def start(self, idea: str, ask: Callable[[Question], str],
               confirm: Callable[[Charter], bool]) -> Charter | None:
         if self.status() != "intake":
             raise RuntimeError("project already has a charter")
-        if not self._events("project.created"):
+        self.submit_idea(idea)
+        while True:
+            view = self.intake()
+            if view.state in ("asking", "drafting"):
+                self.advance_intake()
+            elif view.state == "answering":
+                for q in view.open:
+                    self.answer_intake(q.qid, ask(q.question).strip() or q.question.default)
+            elif view.state == "confirming":
+                assert view.draft is not None
+                if confirm(view.draft):
+                    return self.confirm_charter()
+                self.reject_charter()
+                return None
+            else:
+                return self.charter()
+
+    def submit_idea(self, idea: str) -> None:
+        """Start (or restart) the intake with ``idea``; a repeat of the same idea is a no-op."""
+        if self.status() != "intake":
+            raise RuntimeError("project already has a charter")
+        created = self._events("project.created")
+        if not created or (created[-1].payload["idea"] != idea and idea):
             self.ledger.append("project.created", None, {"idea": idea})
+
+    def intake(self) -> IntakeView:
+        """Where the intake stands, from the events of its current round."""
+        if self.charter() is not None:
+            return IntakeView("done", "", (), None, ())
+        events = self._intake_events()
+        if not events:
+            return IntakeView("new", "", (), None, ())
+        idea = events[0].payload["idea"]
+        asked = [e for e in events if e.kind == "intake.questions"]
+        if not asked:
+            return IntakeView("asking", idea, (), None, ())
+        replies = {e.payload["qid"]: e.payload["answer"]
+                   for e in events if e.kind == "intake.reply"}
+        questions = tuple(IntakeQuestion(q["qid"], Question(
+            q["key"], q["text"], tuple(q["options"]), q["default"]), replies.get(q["qid"]))
+            for q in asked[-1].payload["questions"])
+        feedback = tuple(e.payload["feedback"] for e in events
+                         if e.kind == "intake.rejected" and e.payload.get("feedback"))
+        if any(q.answer is None for q in questions):
+            return IntakeView("answering", idea, questions, None, feedback)
+        last = next((e for e in reversed(events)
+                     if e.kind in ("intake.draft", "intake.rejected")), None)
+        if last is None or last.kind == "intake.rejected":
+            return IntakeView("drafting", idea, questions, None, feedback)
+        return IntakeView("confirming", idea, questions,
+                          Charter.from_dict(last.payload["charter"]), feedback)
+
+    def _intake_events(self) -> list[Event]:
+        """Events since the intake's last (re)start: the latest idea, or a rejection
+        without feedback, which asks the questions again."""
+        events = self._events()
+        starts = [i for i, e in enumerate(events) if e.kind == "project.created"
+                  or (e.kind == "intake.rejected" and not e.payload.get("feedback"))]
+        if not starts:
+            return []
+        begin = starts[-1]
+        idea = next(e for e in reversed(events[:begin + 1]) if e.kind == "project.created")
+        return [idea, *(e for e in events[begin + 1:] if e.kind.startswith("intake."))]
+
+    def advance_intake(self) -> IntakeView:
+        """Run the main agent for the intake's next step, if it needs one (questions or a
+        charter draft); returns the new state. Blocks for the model call."""
+        view = self.intake()
         pi_dir = self.kernel.project.root / "pi"
-        brief = self._venue_brief(idea)
-        (questions, usage), model = self._call_main(
-            lambda a: a.intake_questions(idea, pi_dir / "intake-questions", brief))
-        answers = []
-        for q in questions:
-            answer = ask(q).strip() or q.default
-            answers.append((q, answer))
-        self.ledger.append("intake.answers", None, {
-            "answers": [{**asdict(q), "answer": a} for q, a in answers],
-            "usage": asdict(usage), "model": model})
-        (charter, usage), model = self._call_main(
-            lambda a: a.draft_charter(idea, answers, pi_dir / "intake-charter", brief))
-        if not confirm(charter):
-            self.ledger.append("intake.rejected", None, {"charter": charter.to_dict()})
-            return None
-        self.ledger.append("project.charter", None,
-                           {"charter": charter.to_dict(), "usage": asdict(usage),
-                            "model": model})
-        self._record_venue(charter)
-        return charter
+        if view.state == "asking":
+            brief = self._venue_brief(view.idea)
+            (questions, usage), model = self._call_main(
+                lambda a: a.intake_questions(view.idea, pi_dir / "intake-questions", brief))
+            round_no = len(self._events("intake.questions")) + 1
+            self.ledger.append("intake.questions", None, {
+                "questions": [{"qid": f"intake{round_no}-{i + 1}-{q.key}", **asdict(q)}
+                              for i, q in enumerate(questions)],
+                "usage": asdict(usage), "model": model})
+        elif view.state == "drafting":
+            answers = [(q.question, q.answer or q.question.default) for q in view.questions]
+            if not view.feedback:  # the record of this round's answers, once
+                self.ledger.append("intake.answers", None, {
+                    "answers": [{**asdict(q), "answer": a} for q, a in answers],
+                    "model": self._events("intake.questions")[-1].payload.get("model")})
+            notes = [(Question("feedback", "The user's feedback on the previous charter draft",
+                               (), ""), text) for text in view.feedback]
+            brief = self._latest_venue_brief() or self._venue_brief(view.idea)
+            (charter, usage), model = self._call_main(
+                lambda a: a.draft_charter(view.idea, [*answers, *notes],
+                                          pi_dir / "intake-charter", brief))
+            self.ledger.append("intake.draft", None, {
+                "charter": charter.to_dict(), "usage": asdict(usage), "model": model})
+        return self.intake()
+
+    def answer_intake(self, qid: str, answer: str) -> None:
+        view = self.intake()
+        q = next((q for q in view.open if q.qid == qid), None)
+        if view.state != "answering" or q is None:
+            raise KeyError(f"no open intake question {qid}")
+        self.ledger.append("intake.reply", None,
+                           {"qid": qid, "answer": answer.strip() or q.question.default})
+
+    def confirm_charter(self) -> Charter:
+        view = self.intake()
+        if view.state != "confirming" or view.draft is None:
+            raise RuntimeError(f"no charter draft to confirm (intake is {view.state})")
+        draft = self._events("intake.draft")[-1]
+        self.ledger.append("project.charter", None, {"charter": view.draft.to_dict(),
+                                                     "model": draft.payload.get("model")})
+        self._record_venue(view.draft)
+        return view.draft
+
+    def reject_charter(self, feedback: str = "") -> None:
+        """Reject the draft. With ``feedback`` the main agent redrafts it; without, the
+        intake starts over with new questions."""
+        view = self.intake()
+        if view.state != "confirming" or view.draft is None:
+            raise RuntimeError(f"no charter draft to reject (intake is {view.state})")
+        self.ledger.append("intake.rejected", None, {"charter": view.draft.to_dict(),
+                                                     "feedback": feedback.strip()})
+
+    def _latest_venue_brief(self) -> str:
+        briefs = [e for e in self._events("venue.brief") if "text" in e.payload]
+        return str(briefs[-1].payload["text"]) if briefs else ""
 
     def _venue_brief(self, idea: str) -> str:
         if self.venue_brief is None:
@@ -243,9 +378,16 @@ class Lab:
     # ---- the loop -----------------------------------------------------------------------
 
     def run(self, poll_seconds: float = 30.0,
-            sleep: Callable[[float], None] = time.sleep) -> LabStatus:
+            sleep: Callable[[float], None] = time.sleep, *,
+            through_intake: bool = False) -> LabStatus:
+        """Drive the project until it finishes or is suspended. ``through_intake`` also waits
+        for the user during the intake (for front ends that answer through the ledger)
+        instead of returning ``"intake"``."""
         while True:
             status = self.step()
+            if status == "intake" and through_intake:
+                sleep(min(poll_seconds, BUSY_POLL_SECONDS))
+                continue
             if status in ("finished", "suspended", "intake"):
                 self._join_worker()
                 return status
@@ -256,6 +398,12 @@ class Lab:
 
     def step(self) -> LabStatus:
         status = self.status()
+        if status == "intake":
+            # A front end drives the intake through the ledger; the loop runs its model steps.
+            if self.intake().state in ("asking", "drafting"):
+                self.advance_intake()
+                return "working"
+            return "intake"
         if status is not None:
             return status
         charter = self.charter()

@@ -12,8 +12,9 @@ from datetime import UTC, datetime
 from .ledger import Event, OrderState
 from .workorder import Usage
 
-MAIN_AGENT_USAGE = frozenset({"pi.decision", "pi.escalated", "intake.answers",
-                              "project.charter"})
+# Older ledgers carry the intake's usage on intake.answers and project.charter.
+MAIN_AGENT_USAGE = frozenset({"pi.decision", "pi.escalated", "intake.questions",
+                              "intake.draft", "intake.answers", "project.charter"})
 
 # US dollars per million tokens: (uncached input, cached input, output).
 # Source: https://developers.openai.com/api/docs/models/gpt-6.1-sol (checked 2026-11-17).
