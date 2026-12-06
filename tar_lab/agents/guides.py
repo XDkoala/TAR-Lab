@@ -11,8 +11,11 @@ from pathlib import Path
 # A complete engine task (task.md, evaluate.py, program_0/) to copy the layout from.
 ENGINE_EXAMPLE = (Path(__file__).resolve().parents[2] / "engines" / "ai-scientist-v3"
                   / "examples" / "circpack")
+# The engine lives in the source checkout, not in the installed package.
+_ENGINE_LAYOUT = (f"Copy the layout from `{ENGINE_EXAMPLE}`." if ENGINE_EXAMPLE.is_dir() else
+                  "The engine is not installed with this copy of TAR-Lab: report `needs_help`.")
 # Official LaTeX templates per venue and year, each with a SOURCE.md (see its README.md).
-VENUE_TEMPLATES = Path(__file__).resolve().parents[2] / "templates" / "venues"
+VENUE_TEMPLATES = Path(__file__).resolve().parents[1] / "templates" / "venues"
 BASELINES_DOC = Path(__file__).resolve().parents[1] / "core" / "baselines.py"
 FIGURES_HELPER = (Path(__file__).resolve().parents[1] / "figures" / "runtime"
                   / "tarlab_fig.py")
@@ -127,7 +130,7 @@ GUIDES: dict[str, str] = {
   `metrics.json` with a numeric `combined_score`, higher is better, and `correct.json` with
   `correct` and `message`), `capture.py` (copy it unchanged from the example),
   `program_0/program_spec.toml` with `program_0/src/` holding the baseline program, and a
-  pinned `requirements.txt`. Copy the layout from `{ENGINE_EXAMPLE}`. Create the task's
+  pinned `requirements.txt`. {_ENGINE_LAYOUT} Create the task's
   environment in `engine_tasks/<name>/.venv` (`uv venv` + `uv pip install -r
   requirements.txt`): the engine evaluates every candidate with that interpreter, on this
   machine, GPU included. The evaluator must use development data only, never the held-out

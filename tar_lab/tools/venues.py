@@ -5,7 +5,7 @@ Two sources, merged:
 - ``ccfddl/ccf-deadlines`` (MIT; https://github.com/ccfddl/ccf-deadlines), the community
   list of conference deadlines with CCF, CORE and THCPL ranks, read from the aggregated
   ``allconf.yml`` its site publishes and cached for a day;
-- ``templates/venues/index.toml``, our summary of the official templates we vendor (page
+- ``tar_lab/templates/venues/index.toml``, our summary of the official templates we vendor (page
   limit, anonymity, template folder) and the CCF 7th edition (2026) rank as recorded in each
   ``SOURCE.md``. It also covers journals, which ccfddl does not.
 
@@ -25,7 +25,7 @@ from typing import Any, TypeVar
 
 from .datacache import Cached, DataUnavailable, Fetch, fetch, http_get
 
-INDEX = Path(__file__).resolve().parents[2] / "templates" / "venues" / "index.toml"
+INDEX = Path(__file__).resolve().parents[1] / "templates" / "venues" / "index.toml"
 TEMPLATES = INDEX.parent
 CCFDDL_URLS = ("https://ccfddl.com/conference/allconf.yml",
                "https://ccfddl.github.io/conference/allconf.yml")
@@ -173,7 +173,7 @@ def _merge(v: Venue, e: dict[str, Any]) -> None:
     local = _rank(e.get("ccf"))
     if v.ccf not in ("unknown", local) and local not in ("N/A",):
         v.warnings.append(f"CCF rank: ccfddl says {v.ccf}, the CCF 7th edition list as "
-                          f"recorded in templates/venues says {local}; using {local}")
+                          f"recorded in tar_lab/templates/venues says {local}; using {local}")
     v.ccf = local if local != "N/A" else v.ccf
     v.kind = e.get("kind", v.kind)
     v.template = e.get("template", "")
@@ -190,7 +190,7 @@ def catalog(*, offline: bool = False, get: Fetch | None = None) -> Catalog:
     entries are returned, without deadlines, and that is said in ``warnings``."""
     import yaml
 
-    sources: list[dict[str, Any]] = [{"name": "templates/venues/index.toml",
+    sources: list[dict[str, Any]] = [{"name": "tar_lab/templates/venues/index.toml",
                                       "path": str(INDEX)}]
     warnings: list[str] = []
     venues: list[Venue] = []
@@ -335,7 +335,7 @@ def intake_brief(idea: str, now: datetime, cat: Catalog | None = None) -> str:
     cat = cat or catalog()
     named, _ = resolve(idea, cat)
     level = ccf_level(idea)
-    lines = [(f"Venue facts (from ccfddl/ccf-deadlines and templates/venues; today is "
+    lines = [(f"Venue facts (from ccfddl/ccf-deadlines and tar_lab/templates/venues; today is "
              f"{now:%Y-%m-%d} UTC). Use these, never remembered dates:")]
     if named:
         lines += describe(named, now)

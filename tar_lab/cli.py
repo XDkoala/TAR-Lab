@@ -475,7 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
                            "else 8)")
     tex_check.add_argument("--venue", default=None,
                            help="take the page limit and anonymity from the venue's entry in "
-                           "templates/venues/index.toml (e.g. ICLR, IJCAI)")
+                           "tar_lab/templates/venues/index.toml (e.g. ICLR, IJCAI)")
     tex_check.add_argument("--anonymous", action="store_true",
                            help="flag author names, emails, GitHub links, acknowledgements")
     tex_check.add_argument("--workspace", type=Path, default=None,
@@ -539,7 +539,8 @@ def build_parser() -> argparse.ArgumentParser:
     stats_run.add_argument("--only", action="append", default=None, metavar="ID")
     ven = groups.add_parser(
         "venue", help="venue ranks, deadlines, page limits and templates from public data "
-        "(ccfddl/ccf-deadlines, templates/venues)").add_subparsers(dest="command", required=True)
+        "(ccfddl/ccf-deadlines, tar_lab/templates/venues)"
+    ).add_subparsers(dest="command", required=True)
     ven_list = ven.add_parser("list", help="upcoming deadlines")
     ven_list.add_argument("--ccf", default="A,B", help="ranks, comma-separated (default A,B)")
     ven_list.add_argument("--sub", default="AI", help="CCF area: " + "AI, CG, CT, DB, DS, HI, MX, NW, SC, SE" + ", or all (default AI)")

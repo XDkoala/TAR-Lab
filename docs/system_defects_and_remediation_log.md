@@ -167,6 +167,17 @@ Debian 将 /usr/share/texmf/web2c/texmf.cnf 链接至 /usr/share/texlive/texmf-d
 - **发现的缺陷**：`TARLAB_CODEX_BIN`/`TARLAB_DEVIN_BIN` 指向不存在的文件时，平台仍认为该 CLI 可用。已修复（7adc618）并有测试。
 - **没有覆盖的**：不是干净容器（本机装有 TeX Live，所以 C6 的降级只由测试覆盖）；本机 NVIDIA 驱动版本不匹配，平台检测不到 GPU，主 Agent 因此在方案里加了 CPU 回退；一次邮件通知因 SSL 握手失败没发出（`notify.failed`，之后的通知正常），属于外部偶发问题，平台已按设计记录并继续运行。
 
+## FIX-011 从 wheel 安装后找不到会场模板（2026-12-06）
+
+- **类别**：打包缺陷，通用平台缺陷。
+- **触发条件**：用 `uv build` 构建 wheel 并安装到干净环境后，调用 `venues.local_venue`、`venues.facts` 或 `venues.intake_brief`。
+- **错误信息**：`FileNotFoundError: .../site/templates/venues/index.toml`。
+- **影响**：立项时写会场简介就会失败；写作者说明里的模板目录也指向不存在的位置。从源码目录运行不受影响，所以此前的测试和真跑都没有发现。
+- **根因**：会场模板放在仓库根目录的 `templates/venues/`，不在 `tar_lab` 包里，wheel 不会带上；代码按 `parents[2]` 从仓库根目录找它。
+- **修改**：模板移到 `tar_lab/templates/venues/`，在 `pyproject.toml` 里列为 package data，`venues.py` 和 `agents/guides.py` 改从包内读取。AI-Scientist 引擎本身不在包里，所以引擎示例目录不存在时，工程师说明不再给出这个路径，改为说明本副本未安装引擎、应报告 `needs_help`。
+- **验证**：新增 `tests/test_wheel.py`：先构建 sdist，再从 sdist 构建 wheel，解压后在隔离的 `$HOME` 和 XDG 目录下导入解压出的包，检查会场查询、立项简介、目标会议事实、模板目录和工程师说明。修复前这个测试复现了上面的错误，修复后通过；ruff、mypy 和 278 个测试全部通过。
+- **剩余风险**：从 wheel 安装时，引擎执行者（`ai-scientist`）和 `.tools/` 下的本地工具链仍然只能在源码目录里使用。
+
 ## 自动修复能力的建设顺序
 
 1. 先让错误可复现、可分类，并有明确的输入输出约定。

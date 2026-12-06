@@ -513,7 +513,7 @@ def check_paper(paper_dir: Path, main: str = "main.tex", page_limit: int | None 
     written to ``arxiv_out`` as ``.tar.gz`` when given. ``verify_refs`` looks every cited
     entry up in scholarly databases (network; ``ref_checker`` overrides the client).
     ``venue`` takes the page limit (with or without references) and anonymity from
-    ``templates/venues/index.toml``; explicit ``page_limit``/``anonymous`` still apply."""
+    ``tar_lab/templates/venues/index.toml``; explicit ``page_limit``/``anonymous`` still apply."""
     from ..figures import audit
     from ..figures.build import SPEC, insert_layout_probe, parse_layout
     from . import arxiv as ax
@@ -535,7 +535,7 @@ def check_paper(paper_dir: Path, main: str = "main.tex", page_limit: int | None 
             entry = local_venue(venue)
             if entry is None:
                 checks.append(Check("venue", WARN, f"{venue!r} is not in "
-                                    "templates/venues/index.toml; give --page-limit and "
+                                    "tar_lab/templates/venues/index.toml; give --page-limit and "
                                     "--anonymous yourself"))
             else:
                 limit = entry.get("pages")

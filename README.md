@@ -174,7 +174,7 @@ uv run tarlab review calibrate paper --venue ICLR --score 6   # 按会议真实�
 uv run tarlab compute status               # 云 GPU 的提供方和花费规则（compute.toml）
 ```
 
-- **投稿场所信息**：会议等级、截稿日期来自 ccfddl/ccf-deadlines（MIT，社区维护），页数、匿名要求和模板来自 `templates/venues/index.toml`（由各 `SOURCE.md` 整理，CCF 等级按第 7 版目录；两者不一致时以本地为准并给出提醒）。立项时主 Agent 拿到真实的截稿列表来出题；立项后平台查一次立项书里的目标会议，记进账本（`venue.facts`），之后每次决策都能看到，目标会议改了会重查。`tex check --venue ICLR` 直接套用该会议的页数（区分是否含参考文献）和匿名检查。
+- **投稿场所信息**：会议等级、截稿日期来自 ccfddl/ccf-deadlines（MIT，社区维护），页数、匿名要求和模板来自 `tar_lab/templates/venues/index.toml`（由各 `SOURCE.md` 整理，CCF 等级按第 7 版目录；两者不一致时以本地为准并给出提醒）。立项时主 Agent 拿到真实的截稿列表来出题；立项后平台查一次立项书里的目标会议，记进账本（`venue.facts`），之后每次决策都能看到，目标会议改了会重查。`tex check --venue ICLR` 直接套用该会议的页数（区分是否含参考文献）和匿名检查。
 - **审稿校准**：`tarlab review calibrate` 读取 Paper Copilot（papercopilot/paperlists）整理的 OpenReview 公开记录，给出该会议最近一年的打分刻度、各平均分段的录用率和最相似的投稿及其分数和结果，写进 `reports/calibration.md`。目前有数据的会议：ICLR、NeurIPS、ICML、CVPR、ICCV、ECCV、AAAI、IJCAI、CoRL、RSS、ICRA、IROS、ACM MM（各会议公开的字段不同，没有打分或拒稿记录的会说明）。OpenReview 对匿名请求要求人机验证，所以审稿正文要在 `literature.env` 里配 `OPENREVIEW_USERNAME` 和 `OPENREVIEW_PASSWORD` 才能取到。
 - **云 GPU（只有接口）**：`tar_lab/core/compute.py` 定好了提供方接口、花费闸门和账本记录：每次租用按“单价 × 时长上限”算最坏花费，必须同时在项目剩余预算和 `~/.config/tar-lab/compute.toml` 的单项目上限之内，默认每次都要你批准；租用中的机器按小时计入项目花费。目前没有接任何云服务商。
 
