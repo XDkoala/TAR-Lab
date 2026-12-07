@@ -19,19 +19,22 @@ Typical flow::
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
 from tar_lab.agents.main_agent import JsonModel, MainAgent
-from tar_lab.core.charter import Charter
+from tar_lab.core.charter import ENTRIES, Charter, Entry
 from tar_lab.core.ledger import Event, Ledger, OrderState
 from tar_lab.core.machine import describe
 from tar_lab.core.workorder import McpServer, WorkOrder
+from tar_lab.memory.store import Memory
 
 from . import executors as registry
 from .kernel import Kernel, McpHook, Project
@@ -88,7 +91,7 @@ def open_lab(root: Path, on_attention: Callable[[str, OrderState], None] | None 
         cast(JsonModel, k.executors[second]), k.project.root, machine)
     return Lab(k, agent, default_notifier(), tiers=registry.tiers(k.executors),
                check_requirements=True, dispatcher=dispatcher,
-               venue_brief=venue_brief, venue_facts=venue_facts)
+               venue_brief=venue_brief, venue_facts=venue_facts, memory=Memory())
 
 
 def venue_brief(idea: str, now: datetime) -> str:
@@ -107,6 +110,85 @@ def init_project(root: Path) -> None:
     project = Project(root)
     project.init()
     Ledger(project.ledger_path).close()
+
+
+INPUTS = "inputs"
+
+
+def attach_inputs(root: Path, entry: Entry, inputs: Sequence[str],
+                  memory: Memory | None = None) -> list[str]:
+    """Copy what a project starts from into ``workspace/inputs/`` and return the
+    workspace-relative paths: files and directories are copied, a shelved project's
+    directory becomes a summary of its ledger (``shelved_project.md``), anything else (a
+    URL, an arXiv id, a DOI) is listed in ``inputs/sources.md``."""
+    if entry not in ENTRIES:
+        raise ValueError(f"unknown entry {entry!r}; one of {', '.join(ENTRIES)}")
+    ws = Project(root).workspace
+    out_dir = ws / INPUTS
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rels, refs = [], []
+    for item in inputs:
+        path = Path(item).expanduser()
+        if entry == "shelved" and (path / "ledger.sqlite").is_file():
+            target = out_dir / "shelved_project.md"
+            target.write_text(shelved_summary(path, memory), encoding="utf-8")
+        elif path.is_dir():
+            target = out_dir / path.name
+            shutil.copytree(path, target, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns(".git", ".venv", "__pycache__"))
+        elif path.is_file():
+            target = out_dir / path.name
+            shutil.copyfile(path, target)
+        else:
+            refs.append(item)
+            continue
+        rels.append(str(target.relative_to(ws)))
+    if refs:
+        (out_dir / "sources.md").write_text(
+            "# Sources this project starts from\n\n" + "".join(f"- {r}\n" for r in refs),
+            encoding="utf-8")
+        rels.append(f"{INPUTS}/sources.md")
+    if entry == "shelved" and not any(r.endswith("shelved_project.md") for r in rels):
+        raise ValueError("a shelved-project entry needs the old project's directory")
+    return rels
+
+
+def shelved_summary(old_root: Path, memory: Memory | None = None) -> str:
+    """What a shelved project did, from its ledger, plus its research-memory entries."""
+    ledger = Ledger(Project(old_root).ledger_path)
+    try:
+        events = ledger.events()
+        orders = ledger.orders()
+    finally:
+        ledger.close()
+    charters = [e for e in events if e.kind in ("project.charter", "project.charter_changed")]
+    lines = [f"# Shelved project: {old_root}", ""]
+    if charters:
+        c = Charter.from_dict(charters[-1].payload["charter"])
+        lines += ["## Charter", f"- title: {c.title}", f"- goal: {c.goal}",
+                  f"- idea: {c.idea}", f"- venue: {c.target_venue}",
+                  f"- constraints: {c.constraints}", f"- risks noted: {c.risk_notes}", ""]
+    ends = [e for e in events if e.kind in ("project.finished", "project.suspended")]
+    if ends:
+        last = ends[-1]
+        lines += ["## How it ended", (f"- {last.kind} at {last.ts:%Y-%m-%d}: "
+                  f"{last.payload.get('summary') or last.payload.get('reason', '')}"), ""]
+    lines.append("## Work orders")
+    for oid, st in orders.items():
+        lines.append(f"- {oid} [{st.order.role}] {st.status}: {st.order.goal[:300]}")
+        if st.result:
+            lines.append(f"  result: {st.result.summary[:800]}")
+    talk = [e for e in events if e.kind in ("user.message", "pi.message")][-10:]
+    if talk:
+        lines += ["", "## Last messages"]
+        lines += [f"- {'user' if e.kind == 'user.message' else 'main agent'}: "
+                  f"{e.payload['text'][:400]}" for e in talk]
+    if memory is not None:
+        mine = [m for m in memory.entries()
+                if m.project.get("root") == str(Project(old_root).root)]
+        if mine:
+            lines += ["", "## Its research-memory entries", *(m.line(1200) for m in mine)]
+    return "\n".join(lines) + "\n"
 
 
 def undermind_workspace(lab: Lab, charter: Charter) -> tuple[str | None, str | None]:
@@ -167,13 +249,17 @@ def _lab(root: Path) -> Iterator[Lab]:
         lab.ledger.close()
 
 
-def create(root: Path, idea: str) -> dict[str, Any]:
-    """A new project at ``root`` with ``idea``; the intake waits for ``advance``."""
+def create(root: Path, idea: str, entry: Entry = "idea",
+           inputs: Sequence[str] = ()) -> dict[str, Any]:
+    """A new project at ``root`` with ``idea``; the intake waits for ``advance``. ``entry``
+    and ``inputs``: where it starts from (a paper, reviews, a novelty search, a shelved
+    project; see ``attach_inputs``)."""
     if (Project(root).ledger_path).exists():
         raise ValueError(f"{root} is already a project")
     init_project(root)
     with _lab(root) as lab:
-        lab.submit_idea(idea)
+        rels = attach_inputs(root, entry, inputs, lab.memory) if inputs else []
+        lab.submit_idea(idea, entry, rels)
         return lab.intake().to_dict()
 
 
@@ -222,6 +308,74 @@ def answer(root: Path, qid: str, text: str) -> dict[str, Any]:
             return {"qid": qid, "intake": lab.intake().to_dict()}
         lab.reply(qid, text)
         return {"qid": qid, "intake": None}
+
+
+def submit(root: Path, point: str, path: Path, note: str = "") -> dict[str, Any]:
+    """Hand in the user's own document for an approval point (e.g. an experiment plan)."""
+    with _lab(root) as lab:
+        e = lab.submit_document(point, path, note)
+        return {"seq": e.seq, "file": e.payload["file"], "point": point}
+
+
+def memory_drafts(root: Path) -> list[dict[str, Any]]:
+    with _lab(root) as lab:
+        return lab.memory_drafts()
+
+
+def draft_memories(root: Path) -> list[dict[str, Any]]:
+    """Let the main agent draft memory entries now (blocks for the model)."""
+    with _lab(root) as lab:
+        ids = set(lab.draft_memories())
+        return [d for d in lab.memory_drafts() if d["draft_id"] in ids]
+
+
+def accept_memory(root: Path, draft_id: str, **edits: Any) -> dict[str, Any]:
+    with _lab(root) as lab:
+        return {"draft_id": draft_id, "entry_id": lab.accept_memory(draft_id, **edits)}
+
+
+def reject_memory(root: Path, draft_id: str) -> dict[str, Any]:
+    with _lab(root) as lab:
+        lab.reject_memory(draft_id)
+        return {"draft_id": draft_id, "state": "rejected"}
+
+
+def describe_executor(lab: Lab, name: str) -> dict[str, str]:
+    """What the configuration says about an executor, for the disclosure."""
+    ex = lab.kernel.executors.get(name)
+    profile = getattr(ex, "profile", None)
+    params = []
+    if (effort := getattr(ex, "reasoning_effort", None)):
+        params.append(f"reasoning_effort={effort}")
+    if profile is not None:
+        params += [f"wire={profile.wire}", f"json_mode={profile.json_mode}"]
+    return {"url": str(getattr(profile, "base_url", "") or ""), "params": ", ".join(params)}
+
+
+def disclose(root: Path, fmt: str = "generic", lang: str | None = None,
+             out_dir: Path | None = None) -> dict[str, str]:
+    """Write the AI-use statement and its evidence (default ``workspace/reports/``)."""
+    from tar_lab.core import disclosure
+
+    with _lab(root) as lab:
+        charter = lab.charter()
+        language = lang or (charter.report_language if charter else "en")
+        events = lab.ledger.events()
+        data = disclosure.collect(events, lab.ledger.orders(),
+                                  lambda n: describe_executor(lab, n),
+                                  lab.kernel.project.workspace, lab.ledger.path)
+        out = out_dir or lab.kernel.project.workspace / "reports"
+        out.mkdir(parents=True, exist_ok=True)
+        suffix = "" if fmt == "generic" else f"_{fmt}"
+        statement = out / f"ai_disclosure{suffix}.md"
+        statement.write_text(disclosure.render(data, charter, fmt, language), encoding="utf-8")
+        (out / "ai_disclosure.json").write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        (out / "ai_disclosure_evidence.jsonl").write_text(disclosure.evidence(events),
+                                                         encoding="utf-8")
+        lab.ledger.append("disclosure.exported", None, {"format": fmt, "file": str(statement)})
+        return {"statement": str(statement), "data": str(out / "ai_disclosure.json"),
+                "evidence": str(out / "ai_disclosure_evidence.jsonl")}
 
 
 def say(root: Path, text: str, *, now: bool = False) -> dict[str, Any]:

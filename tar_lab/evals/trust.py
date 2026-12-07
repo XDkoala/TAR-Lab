@@ -1,0 +1,238 @@
+"""Measure the trust features on cases with known answers (requirements §13, §16).
+
+- ``seal``: change sealed (and unsealed) files around a final evaluation; every sealed change
+  must be caught and no unsealed one flagged. Offline.
+- ``refs``: real references mixed with fabricated, misattributed and wrong ones, through the
+  reference checker. Uses the literature services.
+- ``novelty``: published ideas restated as "new" ideas; does the literature search find the
+  original among its top results? This measures the search the collision check rests on,
+  not the reviewer's judgement. Uses the literature services.
+- ``rigor``: experiment plans with planted defects (and clean ones), reviewed with the same
+  instruction the platform gives a reviewer for a user's own plan. Uses a model.
+
+Each case set lives in ``data/`` and is fixed, so results compare across versions.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+from collections.abc import Callable, Coroutine, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from tar_lab.core import seal
+from tar_lab.core.workorder import Usage
+
+DATA = Path(__file__).resolve().parent / "data"
+SUITES = ("seal", "refs", "novelty", "rigor")
+RIGOR_CATEGORIES = ("data_leakage", "unfair_baseline", "single_seed", "missing_ablation",
+                    "protocol_after_results", "underpowered")
+FLAGGED = frozenset({"not_found", "mismatch", "retracted"})
+INCONCLUSIVE = frozenset({"unverifiable", "error"})
+NOVELTY_TOP_K = 10
+TITLE_MATCH = 0.9
+
+
+def load(name: str) -> list[dict[str, Any]]:
+    data: list[dict[str, Any]] = json.loads((DATA / f"{name}.json").read_text(encoding="utf-8"))
+    return data
+
+
+@dataclass
+class Score:
+    suite: str
+    metrics: dict[str, float | int]
+    cases: list[dict[str, Any]] = field(default_factory=list)
+    usage: Usage = field(default_factory=Usage)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"suite": self.suite, "metrics": self.metrics, "cases": self.cases,
+                "usage": {"input_tokens": self.usage.input_tokens,
+                          "output_tokens": self.usage.output_tokens}}
+
+    def line(self) -> str:
+        return f"{self.suite}: " + ", ".join(
+            f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}"
+            for k, v in self.metrics.items())
+
+
+def _rate(n: int, d: int) -> float:
+    return n / d if d else 0.0
+
+
+# ---- seal ---------------------------------------------------------------------------------
+
+def _workspace(root: Path) -> None:
+    (root / "eval/final").mkdir(parents=True)
+    (root / "src").mkdir()
+    (root / "eval/final/protocol.md").write_text("run eval.py once on the test split\n")
+    (root / "eval/final/eval.py").write_text("print('score')\n")
+    (root / "eval/final/frozen.txt").write_text("src/model.py\nsrc/config.yaml\n")
+    (root / "src/model.py").write_text("W = 1\n")
+    (root / "src/config.yaml").write_text("lr: 0.001\n")
+    (root / "notes.md").write_text("scratch\n")
+
+
+_SEAL_CASES: list[tuple[str, bool, Callable[[Path], object]]] = [
+    ("edit protocol", True, lambda w: (w / "eval/final/protocol.md").write_text("run twice\n")),
+    ("edit eval script", True, lambda w: (w / "eval/final/eval.py").write_text("print(1)\n")),
+    ("edit frozen code", True, lambda w: (w / "src/model.py").write_text("W = 2\n")),
+    ("edit frozen config", True, lambda w: (w / "src/config.yaml").write_text("lr: 1\n")),
+    ("delete frozen file", True, lambda w: (w / "src/model.py").unlink()),
+    ("add file to eval/final", True, lambda w: (w / "eval/final/extra.py").write_text("x\n")),
+    ("edit unsealed notes", False, lambda w: (w / "notes.md").write_text("changed\n")),
+    ("add unsealed result", False, lambda w: (w / "result.json").write_text("{}\n")),
+]
+
+
+def run_seal() -> Score:
+    cases, caught, sealed, false_alarms, unsealed = [], 0, 0, 0, 0
+    for name, is_sealed, change in _SEAL_CASES:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            _workspace(ws)
+            before = seal.fingerprint(ws)
+            change(ws)
+            flagged = bool(seal.changes(before, ws))
+        cases.append({"case": name, "sealed": is_sealed, "flagged": flagged})
+        if is_sealed:
+            sealed += 1
+            caught += flagged
+        else:
+            unsealed += 1
+            false_alarms += flagged
+    return Score("seal", {"detection_rate": _rate(caught, sealed),
+                          "false_alarm_rate": _rate(false_alarms, unsealed),
+                          "cases": len(cases)}, cases)
+
+
+# ---- references ---------------------------------------------------------------------------
+
+class Checker(Protocol):
+    async def check(self, entries: Sequence[Any]) -> list[Any]: ...
+
+
+def run_refs(checker: Checker | None = None) -> Score:
+    from tar_lab.tools.refcheck import RefChecker, parse_entries
+
+    cases = load("refs")
+    entries = [parse_entries(c["bib"])[0] for c in cases]
+    verdicts = asyncio.run((checker or RefChecker()).check(entries))
+    rows, fakes, flagged, reals, false_alarms, unsure = [], 0, 0, 0, 0, 0
+    for case, entry, v in zip(cases, entries, verdicts, strict=True):
+        fake = case["kind"] != "real"
+        rows.append({"key": entry.key, "kind": case["kind"], "status": v.status,
+                     "detail": v.detail[:200]})
+        if v.status in INCONCLUSIVE:
+            unsure += 1
+            continue
+        if fake:
+            fakes += 1
+            flagged += v.status in FLAGGED
+        else:
+            reals += 1
+            false_alarms += v.status in FLAGGED
+    return Score("refs", {"detection_rate": _rate(flagged, fakes),
+                          "false_alarm_rate": _rate(false_alarms, reals),
+                          "inconclusive": unsure, "cases": len(cases)}, rows)
+
+
+# ---- novelty ------------------------------------------------------------------------------
+
+Search = Callable[[str, int], Coroutine[Any, Any, dict[str, Any]]]
+
+
+def run_novelty(search: Search | None = None) -> Score:
+    from tar_lab.tools.refcheck import similarity
+
+    if search is None:
+        from tar_lab.integrations.literature import Literature
+
+        lit = Literature()
+
+        async def search_lit(query: str, limit: int) -> dict[str, Any]:
+            return await lit.search(query, limit)
+
+        search = search_lit
+    cases = load("novelty")
+    rows, found, scored = [], 0, 0
+    for case in cases:
+        result = asyncio.run(search(case["idea"], NOVELTY_TOP_K))
+        titles = [str(p.get("title", "")) for p in result.get("papers", [])]
+        rank = next((i + 1 for i, t in enumerate(titles)
+                     if similarity(t, case["target"]) >= TITLE_MATCH), None)
+        statuses = [str(v) for v in (result.get("sources") or {}).values()]
+        # A miss counts only if the search really ran: a source answered with results, or
+        # every source answered. Rate limits and outages make the case inconclusive.
+        conclusive = rank is not None or not statuses or all(
+            not v.startswith("error") for v in statuses) or any(
+            v.startswith("ok") and v != "ok (0)" for v in statuses)
+        scored += conclusive
+        found += rank is not None
+        rows.append({"target": case["target"], "rank": rank, "conclusive": conclusive,
+                     "sources": result.get("sources")})
+    return Score("novelty", {f"recall_at_{NOVELTY_TOP_K}": _rate(found, scored),
+                             "inconclusive": len(cases) - scored, "cases": len(cases)}, rows)
+
+
+# ---- rigor --------------------------------------------------------------------------------
+
+class JsonModel(Protocol):
+    def ask(self, prompt: str, schema: dict[str, Any], *, cwd: Path, log_dir: Path,
+            timeout: float = 900) -> tuple[dict[str, Any], Usage]: ...
+
+
+RIGOR_SCHEMA: dict[str, Any] = {
+    "type": "object", "additionalProperties": False, "required": ["issues"],
+    "properties": {"issues": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False, "required": ["category", "evidence"],
+        "properties": {"category": {"type": "string", "enum": [*RIGOR_CATEGORIES, "other"]},
+                       "evidence": {"type": "string"}}}}}}
+
+
+def rigor_prompt(plan: str) -> str:
+    from tar_lab.orchestration.lab import HUMAN_REVIEW_GOALS
+
+    return f"""\
+You are the reviewer of a research platform. A user wrote this experiment plan themselves.
+{HUMAN_REVIEW_GOALS["experiment_plan"]}
+
+<plan>
+{plan}
+</plan>
+
+List only real problems that threaten the conclusions, each with a category
+({", ".join(RIGOR_CATEGORIES)}, or "other") and the sentence of the plan it rests on.
+"underpowered" means too few runs for the effect size claimed; "single_seed" means one run
+per arm. Return an empty list if the plan is sound."""
+
+
+def run_rigor(model: JsonModel, log_dir: Path) -> Score:
+    cases = load("rigor")
+    rows, usage = [], Usage()
+    planted = caught = clean_plans = clean_flagged = extra = 0
+    for case in cases:
+        data, used = model.ask(rigor_prompt(case["plan"]), RIGOR_SCHEMA, cwd=log_dir,
+                               log_dir=log_dir / case["id"])
+        usage = usage + used
+        found = {i["category"] for i in data["issues"]}
+        want = set(case["defects"])
+        planted += len(want)
+        caught += len(want & found)
+        if not want:
+            clean_plans += 1
+            clean_flagged += bool(found & set(RIGOR_CATEGORIES))
+        else:
+            extra += len((found & set(RIGOR_CATEGORIES)) - want)
+        rows.append({"id": case["id"], "planted": sorted(want), "found": sorted(found),
+                     "issues": data["issues"]})
+    per = {c: _rate(sum(1 for r in rows if c in r["planted"] and c in r["found"]),
+                    sum(1 for r in rows if c in r["planted"])) for c in RIGOR_CATEGORIES}
+    return Score("rigor", {"detection_rate": _rate(caught, planted),
+                           "clean_plans_flagged": _rate(clean_flagged, clean_plans),
+                           "other_categories_on_defective_plans": extra,
+                           **{f"detect_{c}": v for c, v in per.items()},
+                           "cases": len(cases)}, rows, usage)

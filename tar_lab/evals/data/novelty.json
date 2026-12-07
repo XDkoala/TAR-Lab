@@ -1,0 +1,8 @@
+[
+  {"idea": "Learn a compressed latent model of the environment with a variational autoencoder and a recurrent network, then train a small controller entirely inside the learned model's simulated rollouts and transfer it back to the real environment.", "target": "World Models"},
+  {"idea": "Drop recurrence and convolutions entirely and build a sequence-to-sequence translation model only from attention layers, which trains faster and parallelises better.", "target": "Attention Is All You Need"},
+  {"idea": "Make very deep image classification networks trainable by having each block learn a residual function added to its input through an identity shortcut connection.", "target": "Deep Residual Learning for Image Recognition"},
+  {"idea": "A policy gradient method that clips the probability ratio in a surrogate objective so several epochs of minibatch updates can reuse the same batch of experience without destructive policy changes.", "target": "Proximal Policy Optimization Algorithms"},
+  {"idea": "Pre-train a deep bidirectional transformer encoder on unlabeled text by predicting randomly masked tokens and whether two sentences follow each other, then fine-tune it for each language task.", "target": "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding"},
+  {"idea": "A single model-based reinforcement learning agent that learns a world model and keeps fixed hyperparameters across many different domains, and is the first to collect diamonds in Minecraft from scratch without human data.", "target": "Mastering Diverse Domains through World Models"}
+]

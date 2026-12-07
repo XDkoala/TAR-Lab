@@ -104,6 +104,10 @@ def render_prompt(order: WorkOrder, *, resume: bool = False,
     ]
     if order.inputs:
         lines += ["", "## Inputs", *[f"- {i}" for i in order.inputs]]
+    if order.params.get("memory"):
+        lines += ["", str(order.params["memory"])]
+    if order.params.get("independence"):
+        lines += ["", "## Reviewer independence", str(order.params["independence"])]
     lines += tools
     if role.name in GUIDES:
         lines += ["", "## How to work", GUIDES[role.name]]

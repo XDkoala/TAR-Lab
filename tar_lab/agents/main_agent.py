@@ -8,8 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from tar_lab.core.charter import APPROVAL_POINTS, CHARTER_SCHEMA, Charter
+from tar_lab.core.autonomy import STAGES
+from tar_lab.core.charter import APPROVAL_POINTS, CHARTER_SCHEMA, Charter, Entry
 from tar_lab.core.workorder import Usage
+from tar_lab.memory.store import KINDS as MEMORY_KINDS
 
 from .roles import ROLES
 
@@ -38,15 +40,26 @@ ORDER_SCHEMA = _obj({
     "kind": {"type": "string", "enum": ["work", "engine", "final_eval"]},
     "task_dir": _STR,
     "review": {"type": "string", "enum": ["none", *REVIEW_KINDS]},
+    "stage": {"type": "string", "enum": list(STAGES)},
 })
+# Approvals carry the decision material the user needs (requirements §6); plain questions
+# leave those fields empty.
+MATERIALS = ("evidence", "risks", "recommendation", "objections")
 ASK_SCHEMA = _obj({"kind": {"type": "string", "enum": ["question", "approval"]},
                    "point": {"type": "string", "enum": ["none", *APPROVAL_POINTS]},
-                   "text": _STR, "options": _STRS, "default": _STR})
+                   "text": _STR, "options": _STRS, "default": _STR,
+                   **{m: _STR for m in MATERIALS}})
 CHARTER_FIELDS = ("budget_usd", "deadline_hours", "approval_points", "target_venue",
                   "constraints", "on_timeout", "approval_timeout_hours", "max_deep_searches",
-                  "chat_language", "report_language", "paper_language")
+                  "chat_language", "report_language", "paper_language", "autonomy",
+                  "digest_hours")
 CHANGE_SCHEMA = _obj({"field": {"type": "string", "enum": list(CHARTER_FIELDS)},
                       "value": _STR})
+# A lesson for the research memory, drafted by the main agent; the user confirms it.
+# ``evidence``: work-order ids and workspace paths it rests on.
+MEMORY_SCHEMA = _obj({"kind": {"type": "string", "enum": list(MEMORY_KINDS)},
+                      "title": _STR, "text": _STR, "tags": _STRS, "evidence": _STRS})
+MEMORIES_SCHEMA = _obj({"memories": {"type": "array", "items": MEMORY_SCHEMA}})
 DECISION_SCHEMA = _obj({
     "rationale": _STR,
     "message_to_user": _STR,
@@ -56,6 +69,7 @@ DECISION_SCHEMA = _obj({
     "charter_changes": {"type": "array", "items": CHANGE_SCHEMA},
     "finish": {"type": "boolean"},
     "final_summary": _STR,
+    "memories": {"type": "array", "items": MEMORY_SCHEMA},
 })
 # The dispatcher's answer: a decision plus why the main agent must take over ("" if not).
 DISPATCH_SCHEMA = _obj({**DECISION_SCHEMA["properties"], "escalate": _STR})
@@ -81,6 +95,35 @@ Rules:
 - Respect the charter: deadline, budget, constraints, and approval points. Before moving past
   an approval point listed in the charter, ask the user with kind "approval" and include a
   safe default. Ask nothing else unless it truly blocks progress.
+- Autonomy (`autonomy` in the charter): "autonomous" means you decide everything except what
+  the charter's approval points, the budget and large changes reserve for the user, and you
+  may pick the topic yourself; "checkpoints" adds the topic approval; "human" means the user
+  picks the direction, settles the core experiment design, the conclusions and claims, the
+  final wording and whether to submit: you never pick the topic, you offer candidates with
+  evidence and do the work, surveys and checks.
+- Approval points are enforced by the platform. Tag every order with its `stage` (survey,
+  topic, design, experiment, analysis, paper, review). "topic" approval gates design,
+  experiments, analysis and the paper; "experiment_plan" gates experiments, analysis and the
+  paper; "claims" (the conclusions the paper will make, asked after the analysis) gates the
+  paper. An order of a gated stage is rejected until the user answered the latest approval
+  question of that point; the topic's design check is stage "topic" and writes under
+  `results/design_check/` or `reports/`.
+- Every approval comes with decision material, in the chat language: `evidence` (what the
+  options rest on, with paths), `risks`, `recommendation` (yours, with the reason) and
+  `objections` (the strongest case against your recommendation, or against the user's own
+  choice when the user made one; never empty). The platform holds back an approval missing
+  either of the last two. Plain questions leave the four fields empty.
+- When the user gives their own answer instead of an option (their own topic, design or
+  claims) or submits a document, the platform has a reviewer check it before the gated
+  work may start, and asks the user whether to adopt the review ("## Human input" in the
+  state). Wait for that; do not argue the same point again afterwards.
+- Research memory: what earlier projects learned is listed under "## Research memory" when
+  relevant. Use it as leads (what failed, what can be reused), never as evidence: numbers and
+  citations must come from this project's results and real papers. When you finish, fill
+  `memories` with what a later project should know: decisions and why, failed experiments
+  and negative results, reusable baselines, configs and scripts with their sources and
+  licenses, review feedback, pitfalls. Each entry names its `evidence` (order ids, paths).
+  The user confirms each one. Leave `memories` empty otherwise.
 - Venue ranks, deadlines and page limits come from the venue facts the platform gives you
   (public data: ccfddl deadlines, the CCF 7th edition list, official templates), never from
   memory. If the target venue's deadline has passed or falls before the work can be done,
@@ -188,19 +231,22 @@ class Decision:
     cancel_orders: tuple[str, ...] = ()
     charter_changes: tuple[dict[str, str], ...] = ()
     escalate: str = ""  # dispatcher only
+    memories: tuple[dict[str, Any], ...] = ()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Decision:
         return cls(data["rationale"], tuple(data["orders"]), tuple(data["ask_user"]),
                    bool(data["finish"]), data["final_summary"],
                    data.get("message_to_user", ""), tuple(data.get("cancel_orders", ())),
-                   tuple(data.get("charter_changes", ())), data.get("escalate", ""))
+                   tuple(data.get("charter_changes", ())), data.get("escalate", ""),
+                   tuple(data.get("memories", ())))
 
     def to_dict(self) -> dict[str, Any]:
         return {"rationale": self.rationale, "message_to_user": self.message_to_user,
                 "orders": list(self.orders), "cancel_orders": list(self.cancel_orders),
                 "ask_user": list(self.ask_user), "charter_changes": list(self.charter_changes),
-                "finish": self.finish, "final_summary": self.final_summary}
+                "finish": self.finish, "final_summary": self.final_summary,
+                "memories": list(self.memories)}
 
 
 @dataclass
@@ -213,10 +259,10 @@ class MainAgent:
         machine = f"\n\nMachine:\n{self.machine}" if self.machine else ""
         return f"{PI_BRIEF}{_roles()}{machine}"
 
-    def intake_questions(self, idea: str, log_dir: Path,
-                         facts: str = "") -> tuple[list[Question], Usage]:
+    def intake_questions(self, idea: str, log_dir: Path, facts: str = "",
+                         entry: Entry = "idea") -> tuple[list[Question], Usage]:
         prompt = f"""\
-{self._brief()}{_facts(facts)}
+{self._brief()}{_facts(facts)}{_entry(entry)}
 
 A user just started a project with this request:
 <request>
@@ -231,7 +277,10 @@ exact text of one of the `options` (never empty). For budget, offer 2-3 tiers in
 of model and compute spend; for the deadline, 2-3 tiers in hours or days; say briefly what
 each tier makes likely or unlikely. Write the questions in the user's language. `key` is a
 short snake_case identifier. If the user names a venue level (e.g. CCF B) but no venue,
-offer concrete venues from the venue facts whose deadline the project can meet."""
+offer concrete venues from the venue facts whose deadline the project can meet. If the
+research memory lists related earlier work of this user, start the first question's text
+with one or two sentences on what it found (what failed and why, what can be reused), so
+the user hears it before deciding."""
         data, usage = self.model.ask(prompt, INTAKE_SCHEMA, cwd=self.root, log_dir=log_dir)
         questions = []
         for q in data["questions"][:4]:
@@ -243,10 +292,11 @@ offer concrete venues from the venue facts whose deadline the project can meet."
         return questions, usage
 
     def draft_charter(self, idea: str, answers: Sequence[tuple[Question, str]],
-                      log_dir: Path, facts: str = "") -> tuple[Charter, Usage]:
+                      log_dir: Path, facts: str = "",
+                      entry: Entry = "idea") -> tuple[Charter, Usage]:
         qa = "\n".join(f"- {q.text}\n  answer: {a}" for q, a in answers) or "- (none)"
         prompt = f"""\
-{self._brief()}{_facts(facts)}
+{self._brief()}{_facts(facts)}{_entry(entry)}
 
 Turn this request and the user's intake answers into a project charter.
 <request>
@@ -264,9 +314,34 @@ unlikely, and anything in the request that is unrealistic. `on_timeout` is what 
 the user does not answer an approval in time: "default" takes the safe default, "suspend"
 pauses the project. `target_venue` names a concrete venue and year when one was chosen
 (e.g. "IJCAI 2027", "NeurIPS 2027 workshop"), checked against the venue facts; a deadline
-before the project can end is unrealistic and goes into `risk_notes`."""
+before the project can end is unrealistic and goes into `risk_notes`.
+`autonomy` is how much the user decides: "autonomous" for small, well-defined tasks
+(reproducing a paper, an ablation set, a novelty search), "checkpoints" for an ordinary
+project, "human" for a thesis, a submission the user signs and answers for, or a large
+project. Use what the user asked for; otherwise recommend one by size and purpose and say
+why in `autonomy_reason` (in the user's language). Each level implies approval points (none;
+topic; topic, experiment_plan, claims and paper_final); the platform adds them.
+`digest_hours` is how often the user gets a digest of progress, spend, problems and pending
+decisions (24 unless the user asked otherwise; 0 for none)."""
         data, usage = self.model.ask(prompt, CHARTER_SCHEMA, cwd=self.root, log_dir=log_dir)
-        return Charter.from_dict({**data, "idea": idea}), usage
+        return Charter.from_dict({**data, "idea": idea, "entry": entry}), usage
+
+    def draft_memories(self, context: str, log_dir: Path) -> tuple[list[dict[str, Any]], Usage]:
+        """Lessons for the research memory from a project in any state (finished, stopped or
+        failed); the user confirms each one."""
+        prompt = f"""\
+{self._brief()}
+
+Project state (from the ledger):
+{context}
+
+Write the entries a later project of this user should find in the research memory: the
+decisions and why, failed experiments and negative results, reusable baselines, configs
+and scripts (with sources and licenses), review feedback and pitfalls. Only what this
+project actually showed; each entry names its `evidence` (order ids, workspace paths). Write
+in the charter's report language. Return no entries if there is nothing worth keeping."""
+        data, usage = self.model.ask(prompt, MEMORIES_SCHEMA, cwd=self.root, log_dir=log_dir)
+        return list(data["memories"]), usage
 
     def decide(self, context: str, log_dir: Path, *,
                dispatcher: bool = False) -> tuple[Decision, Usage]:
@@ -287,6 +362,40 @@ then write `final_summary` for the user, who must confirm."""
 
 def _facts(text: str) -> str:
     return f"\n\n{text}" if text.strip() else ""
+
+
+# What each entry point changes about the plan (requirements §4); inputs are under
+# ``workspace/inputs/``.
+ENTRY_NOTES: dict[str, str] = {
+    "idea": "",
+    "paper": (
+        "This project starts from a paper (`inputs/`). Reproduce its main results first: "
+        "`reports/reproduction.md` compares the reproduced numbers with the paper's and "
+        "explains every gap. Then continue as an ordinary project that improves on it, "
+        "unless the charter's goal is the reproduction alone."),
+    "review": (
+        "This project answers reviews of an existing paper (`inputs/`: the reviews and the "
+        "paper). The topic is given. Deliver `reports/review_response.md` (every point, "
+        "with what was done or why not), the supplementary experiments the reviews call "
+        "for, and the revised paper in `paper/`."),
+    "novelty": (
+        "This project is a novelty search before a proposal, grant or patent: survey only, "
+        "no experiments and no paper (the platform rejects those stages). Deliver "
+        "`reports/novelty_report.md`: the closest prior work with sources, how the idea "
+        "differs, and how confident the conclusion is and why (run a deep search when "
+        "available). It is a draft for a human examiner, not a certificate."),
+    "shelved": (
+        "This project reopens a shelved earlier project (`inputs/shelved_project.md`: its "
+        "charter, work, results and research-memory entries). First deliver "
+        "`reports/retrospective.md`: why it stopped, what has changed since (new papers, "
+        "tools, compute), and a recommendation to continue or abandon, with reasons. Ask "
+        "the user before restarting the work."),
+}
+
+
+def _entry(entry: str) -> str:
+    note = ENTRY_NOTES.get(entry, "")
+    return f"\n\nEntry point: {note}" if note else ""
 
 
 def compact(data: Any, limit: int = 600) -> str:

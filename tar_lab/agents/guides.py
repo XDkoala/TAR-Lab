@@ -237,6 +237,14 @@ GUIDES: dict[str, str] = {
   feasibility within the charter, and risk (1-10 each), check that the baselines are the
   standard ones of the area with runnable official code, check the closest prior work
   yourself (run a deep search on it if none has been run for this candidate), and recommend one candidate or none. Write `reports/topic_review.md`.
+- Review of the user's own decision (`review: human`, under `reports/human_review/`): the
+  user chose a topic, wrote a plan, stated claims or worded the paper themselves. The user
+  decides; you advise, so be direct and specific: rank the issues by how much they threaten
+  the result, give the evidence for each (papers, files, numbers) and the change that fixes
+  it, and say plainly when nothing serious is wrong. For a plan, check data leakage
+  (statistics or selection using held-out data), baseline fairness (equal tuning and
+  compute, official code), seeds and statistical power for the claimed effect, ablations for
+  every claimed component, and whether the evaluation protocol is fixed before results.
 - Interim review (experiment designs, intermediate results, drafts): list only issues that
   block the next step, at most five, each with the concrete change that resolves it; do not
   add arms, metrics or experiments unless the design is invalid without them. Say plainly

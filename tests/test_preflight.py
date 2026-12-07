@@ -6,7 +6,7 @@ from tar_lab.core import preflight
 from tar_lab.core.workorder import WorkResult
 from tar_lab.figures import build as fb
 
-from .orchestration.test_lab import FakeModel, decision, make_lab, order
+from .orchestration.test_lab import FakeModel, approve_topic, decision, make_lab, order
 
 
 def test_requirements_follow_executors_and_roles() -> None:
@@ -41,6 +41,7 @@ def test_lab_rejects_a_stage_whose_tools_are_missing(tmp_path: Path,
     model = FakeModel([decision([writer, order("engineer")]), decision(),
                        decision()])
     lab, sent = make_lab(tmp_path, model, [WorkResult("done", "ok", session_id="s")])
+    approve_topic(lab)
     lab.check_requirements = True
     lab.step()
     [rejected] = lab._events("lab.order_rejected")
@@ -73,6 +74,7 @@ def test_without_tex_topic_review_runs_paper_is_rejected_and_agent_is_told(
     paper = {**order("writer"), "deliverables": ["paper/main.pdf"]}
     model = FakeModel([decision([topic, paper]), decision(), decision()])
     lab, _ = make_lab(tmp_path, model, [WorkResult("done", "ok", session_id="s")])
+    approve_topic(lab)
     lab.check_requirements = True
     lab.step()
     [rejected] = lab._events("lab.order_rejected")

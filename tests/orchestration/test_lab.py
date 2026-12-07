@@ -12,7 +12,13 @@ from typing import Any
 
 import pytest
 
-from tar_lab.agents.main_agent import CHARTER_SCHEMA, DECISION_SCHEMA, INTAKE_SCHEMA, MainAgent
+from tar_lab.agents.main_agent import (
+    CHARTER_SCHEMA,
+    DECISION_SCHEMA,
+    INTAKE_SCHEMA,
+    MEMORIES_SCHEMA,
+    MainAgent,
+)
 from tar_lab.core.ledger import Ledger
 from tar_lab.core.workorder import Usage, WorkResult
 from tar_lab.orchestration.kernel import Kernel, Project
@@ -24,7 +30,8 @@ from .test_kernel import FakeExecutor
 CHARTER = {"title": "Tiny world model", "goal": "workshop paper", "target_venue": "workshop",
            "constraints": "8 GB GPU", "budget_usd": 30, "deadline_hours": 24,
            "approval_points": ["topic"], "chat_language": "zh", "report_language": "zh",
-           "paper_language": "en", "on_timeout": "default", "risk_notes": "small budget"}
+           "paper_language": "en", "on_timeout": "default", "risk_notes": "small budget",
+           "autonomy": "checkpoints", "autonomy_reason": "ordinary project", "digest_hours": 0}
 
 
 def decision(orders: list[dict[str, Any]] | None = None, ask: list[dict[str, Any]] | None = None,
@@ -33,7 +40,7 @@ def decision(orders: list[dict[str, Any]] | None = None, ask: list[dict[str, Any
     return {"rationale": "r", "message_to_user": message, "orders": orders or [],
             "cancel_orders": cancel or [], "ask_user": ask or [],
             "charter_changes": changes or [], "finish": finish,
-            "final_summary": "all done" if finish else ""}
+            "final_summary": "all done" if finish else "", "memories": []}
 
 
 def order(role: str = "researcher", minutes: float = 30) -> dict[str, Any]:
@@ -48,6 +55,7 @@ APPROVAL = {"kind": "approval", "text": "Pick topic?", "options": ["A", "B"], "d
 class FakeModel:
     decisions: list[Any] = field(default_factory=list)
     prompts: list[str] = field(default_factory=list)
+    charter: dict[str, Any] | None = None
 
     def ask(self, prompt: str, schema: dict[str, Any], *, cwd: Path, log_dir: Path,
             timeout: float = 900) -> tuple[dict[str, Any], Usage]:
@@ -56,8 +64,8 @@ class FakeModel:
             return {"questions": [{"key": "budget", "text": "Budget?",
                                    "options": ["$30", "$100"], "default": ""}]}, Usage(5, 0, 1)
         if schema is CHARTER_SCHEMA:
-            return dict(CHARTER), Usage(5, 0, 1)
-        assert schema is DECISION_SCHEMA
+            return dict(self.charter or CHARTER), Usage(5, 0, 1)
+        assert schema is DECISION_SCHEMA or schema is MEMORIES_SCHEMA
         nxt = self.decisions.pop(0)
         if isinstance(nxt, Exception):
             raise nxt
@@ -91,6 +99,13 @@ def make_lab(tmp_path: Path, model: FakeModel, results: list[WorkResult] | None 
               confirm_finish=confirm_finish, **lab_kw)
     lab.start("write a world model paper", ask=lambda q: "", confirm=lambda c: True)
     return lab, sent
+
+
+def approve_topic(lab: Lab) -> None:
+    """The user approved a topic, so the stages it gates may run."""
+    lab.ledger.append("user.question", None, {"qid": "qt", "kind": "approval", "point": "topic",
+                                              "text": "t", "options": ["A"], "default": "A"})
+    lab.ledger.append("user.reply", None, {"qid": "qt", "answer": "A", "auto": False})
 
 
 def test_intake_records_defaults_and_charter(tmp_path: Path) -> None:
@@ -365,7 +380,7 @@ def test_finish_question_times_out_to_the_charter_default(tmp_path: Path) -> Non
     assert lab.step() == "finished"
 
 
-TOPIC = {**APPROVAL, "point": "topic"}
+TOPIC = {**APPROVAL, "point": "topic", "evidence": "survey", "risks": "taken", "recommendation": "A", "objections": "B is cheaper"}
 
 
 def write_summary(lab: Lab, text: str = "我们要做什么：……") -> None:
@@ -389,7 +404,8 @@ def test_topic_approval_waits_for_summary_and_deep_search(tmp_path: Path) -> Non
     lab.step()  # the hold woke the main agent, which asks again
     assert "Questions held back" in model.prompts[-1] and "topic_summary.md" in model.prompts[-1]
     [(qid, q)] = lab.questions().items()
-    assert q.payload["text"].startswith("我们要做什么") and q.payload["text"].endswith("Pick topic?")
+    assert q.payload["text"].startswith("我们要做什么") and "Pick topic?" in q.payload["text"]
+    assert q.payload["text"].endswith("**AI 的反对意见**: B is cheaper")
     assert "深度检索" not in q.payload["text"]
     assert "Approval needed: Tiny world model" in sent
     charter = lab.charter()
@@ -546,6 +562,7 @@ def test_engine_order_needs_a_complete_task_then_runs_on_the_engine(tmp_path: Pa
     bad = {**order("engineer", minutes=35), "kind": "engine", "task_dir": "engine_tasks/pack"}
     model = FakeModel([decision([bad]), decision(), decision([bad]), decision()])
     lab, _ = make_lab(tmp_path, model)
+    approve_topic(lab)
     lab.kernel.executors["ai-scientist"] = engine  # type: ignore[index]
     steps_until(lab, lambda: len(model.prompts) == 4)  # intake, charter, two decisions
     [rejected] = lab._events("lab.order_rejected")
@@ -593,6 +610,7 @@ def test_final_evaluation_is_sealed_checked_and_rerun_only_with_approval(tmp_pat
     model = FakeModel([decision([final]), decision(), decision([final]), decision([final]),
                        decision(), decision()])
     lab, sent = make_lab(tmp_path, model, executor=ex)
+    approve_topic(lab)
     steps_until(lab, lambda: len(model.prompts) == 4)
     [rejected] = lab._events("lab.order_rejected")
     assert "eval/final/protocol.md" in rejected.payload["reason"]
@@ -616,7 +634,7 @@ def test_final_evaluation_is_sealed_checked_and_rerun_only_with_approval(tmp_pat
                                             "eval/final/dry_run.json",
                                             "eval/final/baselines.toml"}
     oid = sealed.order_id
-    assert oid is not None and lab.ledger.orders()[oid].order.params == {"final_eval": True}
+    assert oid is not None and lab.ledger.orders()[oid].order.params.get("final_eval") is True
     [check] = lab._events("eval.verified")
     assert check.payload["changed"] == check.payload["modified"] == ["code/model.py"]
     assert check.payload["added"] == check.payload["removed"] == []
@@ -641,6 +659,7 @@ def test_declined_rerun_rejects_the_order(tmp_path: Path) -> None:
     final = {**order("engineer"), "kind": "final_eval", "task_dir": ""}
     model = FakeModel([decision([final]), decision([final]), decision()])
     lab, _ = make_lab(tmp_path, model, executor=ex)
+    approve_topic(lab)
     ws = lab.kernel.project.workspace
     (ws / "eval" / "final").mkdir(parents=True)
     (ws / "eval" / "final" / "protocol.md").write_text("Run it once.\n")
@@ -831,7 +850,8 @@ def test_design_rounds_are_counted_and_review_kind_recorded(tmp_path: Path) -> N
     lab, _ = make_lab(tmp_path, model, [WorkResult("done", "d"), WorkResult("done", "r")])
     for _ in range(4):
         lab.step()
-    params = [s.order.params for s in lab.ledger.orders().values()]
+    params = [{k: v for k, v in s.order.params.items() if k != "recorded_model"}
+              for s in lab.ledger.orders().values()]
     assert params == [{}, {"review": "interim"}]
     assert "1 designer order(s) and 1 interim review(s)" in model.prompts[-1]
 

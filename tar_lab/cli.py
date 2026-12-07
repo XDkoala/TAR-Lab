@@ -7,12 +7,13 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import anyio
 
@@ -235,8 +236,18 @@ def _lab_command(args: argparse.Namespace) -> int:
             return args.defaults or input("\n确认立项？/ Start? [Y/n] ").strip().lower() in (
                 "", "y", "yes", "是")
 
-        charter = lab.start(args.idea, ask=(lambda q: "") if args.defaults else _ask,
-                            confirm=confirm)
+        inputs = projects.attach_inputs(args.project, args.entry, args.input, lab.memory) \
+            if args.input else []
+        told: list[str] = []
+
+        def ask(q: Question) -> str:
+            if not told and (recalled := lab.intake().memory):
+                print(f"\n{recalled}")
+            told.append(q.key)
+            return "" if args.defaults else _ask(q)
+
+        charter = lab.start(args.idea, ask=ask, confirm=confirm, entry=args.entry,
+                            inputs=inputs)
         if charter is None:
             print("Not started; run `tarlab new` again to redo the intake.")
             return 1
@@ -253,6 +264,11 @@ def _lab_command(args: argparse.Namespace) -> int:
         print(f"Project {status}.")
         return {"finished": service.EXIT_FINISHED,
                 "suspended": service.EXIT_SUSPENDED}.get(status, 1)
+    if args.group == "submit":
+        e = lab.submit_document(args.point, args.file, args.note)
+        print(f"Recorded as {e.payload['file']}; a reviewer will check it before the work it "
+              "gates starts.")
+        return 0
     if args.group == "reply":
         lab.reply(args.qid, args.answer)
         print(f"Answer recorded for {args.qid}.")
@@ -432,6 +448,56 @@ def build_parser() -> argparse.ArgumentParser:
     new.add_argument("project", type=Path)
     new.add_argument("idea")
     new.add_argument("--defaults", action="store_true", help="accept every default answer")
+    new.add_argument("--from", dest="entry", default="idea",
+                     choices=["idea", "paper", "review", "novelty", "shelved"],
+                     help="where the project starts: an idea, a paper to reproduce and improve, "
+                          "reviews to answer, a novelty search, or a shelved project")
+    new.add_argument("--input", action="append", default=[],
+                     help="what it starts from: a file, a directory, a URL or arXiv id, or "
+                          "the shelved project's directory (repeatable)")
+    sub = groups.add_parser("submit", help="hand in your own document for an approval point "
+                                           "(a reviewer checks it before the gated work)")
+    sub.add_argument("project", type=Path)
+    sub.add_argument("point", choices=["topic", "experiment_plan", "claims", "paper_final"])
+    sub.add_argument("file", type=Path)
+    sub.add_argument("--note", default="")
+    mem = groups.add_parser("memory", help="research memory across projects"
+                            ).add_subparsers(dest="command", required=True)
+    mem_list = mem.add_parser("list", help="every entry")
+    mem_list.add_argument("--json", action="store_true")
+    mem.add_parser("search", help="entries matching a query").add_argument("query")
+    mem.add_parser("show", help="one entry with its sources").add_argument("id")
+    mem_retire = mem.add_parser("retire", help="mark an entry overturned by later results")
+    mem_retire.add_argument("id")
+    mem_retire.add_argument("--reason", required=True)
+    mem.add_parser("delete", help="delete an entry").add_argument("id")
+    mem.add_parser("export", help="all entries as JSON lines").add_argument(
+        "file", type=Path, nargs="?")
+    mem.add_parser("drafts", help="a project's drafts waiting for you").add_argument(
+        "project", type=Path)
+    mem.add_parser("draft", help="let the main agent draft entries now (any project state)"
+                   ).add_argument("project", type=Path)
+    for name, help_text in (("accept", "store a draft in the memory"),
+                            ("reject", "discard a draft")):
+        cmd = mem.add_parser(name, help=help_text)
+        cmd.add_argument("project", type=Path)
+        cmd.add_argument("draft_id")
+        if name == "accept":
+            cmd.add_argument("--title")
+            cmd.add_argument("--text")
+    disc = groups.add_parser("disclose", help="write the AI-use statement and its evidence "
+                                              "from the ledger")
+    disc.add_argument("project", type=Path)
+    disc.add_argument("--format", default="generic", choices=["generic", "paper", "thesis"])
+    disc.add_argument("--lang", choices=["zh", "en"])
+    disc.add_argument("--out", type=Path, help="directory (default workspace/reports)")
+    ev = groups.add_parser("eval", help="evaluation sets").add_subparsers(
+        dest="command", required=True)
+    ev_trust = ev.add_parser("trust", help="measure the trust features on known cases: seal "
+                                           "(offline), refs and novelty (literature services), "
+                                           "rigor (main-agent model)")
+    ev_trust.add_argument("--only", action="append", choices=["seal", "refs", "novelty", "rigor"])
+    ev_trust.add_argument("--out", type=Path, help="write the full results as JSON")
     run = groups.add_parser("run", help="run a project until it finishes or is suspended")
     run.add_argument("project", type=Path)
     run.add_argument("--poll", type=float, default=30.0, help="seconds between checks")
@@ -639,6 +705,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "compare":
             return _engine_compare(args.run_dirs)
         return _engine_summary(args.run_dir)
+    if args.group == "memory":
+        return _memory_command(args)
+    if args.group == "disclose":
+        paths = projects.disclose(args.project, args.format, args.lang, args.out)
+        print("\n".join(f"{k}: {v}" for k, v in paths.items()))
+        return 0
+    if args.group == "eval":
+        return _eval_command(args)
     if args.group == "project":
         _init_project(args.project)
         print(f"Project ready: {args.project}")
@@ -824,7 +898,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print("Sent.")
         return 0
-    if args.group in ("new", "run", "status", "inbox", "reply", "resume", "say", "pause",
+    if args.group in ("new", "run", "status", "inbox", "reply", "resume", "say", "pause", "submit",
                       "stop"):
         return _lab_command(args)
     if args.command == "serve":
@@ -857,6 +931,78 @@ def main(argv: Sequence[str] | None = None) -> int:
     except LoginRequiredError as exc:
         print(exc, file=sys.stderr)
         return 2
+
+
+def _memory_command(args: argparse.Namespace) -> int:
+    from .memory.store import Memory
+
+    memory = Memory()
+    try:
+        if args.command == "list":
+            entries = memory.entries()
+            if args.json:
+                _print_json([e.to_dict() for e in entries])
+            else:
+                print("\n".join(e.line(200) for e in entries) or f"No entries in {memory.root}.")
+        elif args.command == "search":
+            print("\n".join(e.line() for e in memory.search(args.query, 10)) or "No match.")
+        elif args.command == "show":
+            _print_json(memory.get(args.id).to_dict())
+        elif args.command == "retire":
+            print(memory.retire(args.id, args.reason).line())
+        elif args.command == "delete":
+            memory.delete(args.id)
+            print(f"Deleted {args.id}.")
+        elif args.command == "export":
+            text = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in memory.export())
+            if args.file:
+                args.file.write_text(text, encoding="utf-8")
+                print(f"Wrote {len(memory.export())} entries to {args.file}.")
+            else:
+                print(text, end="")
+        elif args.command == "drafts":
+            for d in projects.memory_drafts(args.project):
+                print(f"[{d['draft_id']}] {d['state']:8} {d['kind']}: {d['title']}\n  "
+                      f"{d['text'][:400]}\n  evidence: {', '.join(d['evidence']) or '-'}")
+        elif args.command == "draft":
+            drafts = projects.draft_memories(args.project)
+            print(f"{len(drafts)} drafts; review them with `tarlab memory drafts "
+                  f"{args.project}`.")
+        elif args.command == "accept":
+            out = projects.accept_memory(args.project, args.draft_id, title=args.title,
+                                         text=args.text)
+            print(f"Stored as {out['entry_id']} in {memory.root}.")
+        else:
+            projects.reject_memory(args.project, args.draft_id)
+            print(f"Discarded {args.draft_id}.")
+    except (KeyError, ValueError) as exc:
+        print(str(exc).strip("'\""), file=sys.stderr)
+        return 1
+    return 0
+
+
+def _eval_command(args: argparse.Namespace) -> int:
+    from .evals import trust
+
+    suites = args.only or list(trust.SUITES)
+    scores = []
+    for suite in suites:
+        if suite == "seal":
+            score = trust.run_seal()
+        elif suite == "refs":
+            score = trust.run_refs()
+        elif suite == "novelty":
+            score = trust.run_novelty()
+        else:
+            executors = _executors()
+            model = executors[_main_executor(executors)]
+            with tempfile.TemporaryDirectory() as tmp:
+                score = trust.run_rigor(cast(trust.JsonModel, model), Path(tmp))
+        print(score.line())
+        scores.append(score.to_dict())
+    if args.out:
+        args.out.write_text(json.dumps(scores, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0
 
 
 def _venue_command(args: argparse.Namespace) -> int:
