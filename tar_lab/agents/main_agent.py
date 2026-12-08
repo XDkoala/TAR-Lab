@@ -106,8 +106,8 @@ Rules:
   experiments, analysis and the paper; "experiment_plan" gates experiments, analysis and the
   paper; "claims" (the conclusions the paper will make, asked after the analysis) gates the
   paper. An order of a gated stage is rejected until the user answered the latest approval
-  question of that point; the topic's design check is stage "topic" and writes under
-  `results/design_check/` or `reports/`.
+  question of that point; the topic's design check is stage "topic" and every one of its
+  deliverables names `design_check` (e.g. `results/design_check/`, `reports/design_check.md`).
 - Every approval comes with decision material, in the chat language: `evidence` (what the
   options rest on, with paths), `risks`, `recommendation` (yours, with the reason) and
   `objections` (the strongest case against your recommendation, or against the user's own

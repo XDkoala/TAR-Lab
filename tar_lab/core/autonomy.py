@@ -48,13 +48,13 @@ def stage_of(order: Mapping[str, object]) -> Stage:
     deliverables show (engine runs and final evaluations are experiments; a writer producing
     the paper is the paper stage) and what it declares. A declared stage can only move an
     order later, never earlier; only a reviewer can declare "review". An engineer whose
-    deliverables are all the topic's design check (or reports) is at the topic stage."""
+    deliverables all name the topic's design check is at the topic stage."""
     role = str(order.get("role", ""))
     raw = order.get("deliverables")
     deliverables = [str(d) for d in raw] if isinstance(raw, list | tuple) else []
     signs: list[Stage] = [ROLE_FLOOR.get(role, "survey")]
     if role == "engineer" and deliverables and all(
-            DESIGN_CHECK in d or d.startswith("reports/") for d in deliverables):
+            DESIGN_CHECK in d for d in deliverables):
         signs = ["topic"]
     if order.get("kind") in ("engine", "final_eval"):
         signs.append("experiment")

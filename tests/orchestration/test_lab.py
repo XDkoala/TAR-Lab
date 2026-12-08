@@ -44,7 +44,9 @@ def decision(orders: list[dict[str, Any]] | None = None, ask: list[dict[str, Any
 
 
 def order(role: str = "researcher", minutes: float = 30) -> dict[str, Any]:
-    return {"role": role, "goal": f"{role} work", "deliverables": ["reports/x.md"],
+    # an engineer's pre-topic work is the design check; these tests are about scheduling
+    out = "reports/design_check.md" if role == "engineer" else "reports/x.md"
+    return {"role": role, "goal": f"{role} work", "deliverables": [out],
             "acceptance": "exists", "minutes": minutes, "inputs": []}
 
 

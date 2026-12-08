@@ -470,11 +470,8 @@ class Lab:
             answer, own = rest, True
         if own and not answer.strip():
             raise ValueError("write your own answer, not just the option")
-        if not auto and q.get("purpose") == "human_review":
-            rest = _after(answer, (OVERRIDE, OVERRIDE_EN))
-            if rest is not None and not rest.strip():
-                raise ValueError("say why you do not adopt the review")
-            answer = answer if rest is None else rest
+        if q.get("purpose") == "human_review":
+            answer = _review_answer(answer)
         self.ledger.append("user.reply", None, {"qid": qid, "answer": answer, "auto": auto})
         if not auto and own and q.get("kind") == "approval" and point in HUMAN_REVIEW_GOALS:
             self.ledger.append("lab.human_input", None, {
@@ -1862,6 +1859,21 @@ def _shown(value: Any) -> str:
 
 def _exclusive(order: WorkOrder) -> bool:
     return order.role in EXCLUSIVE_ROLES or order.executor.startswith("ai-scientist")
+
+
+def _review_answer(answer: str) -> str:
+    """The reply to "adopt the review?" as the adopt option or the reason for not adopting.
+    Only a reply starting with one of the two options counts; anything else is rejected, so
+    a free-text "ok" is never logged as an override."""
+    rest = _after(answer, (OVERRIDE, OVERRIDE_EN))
+    if rest is not None:
+        if not rest.strip():
+            raise ValueError("say why you do not adopt the review")
+        return rest
+    if _after(answer, (ADOPT, ADOPT_EN, "采纳", "adopt")) is not None:
+        return ADOPT
+    raise ValueError(f"start the reply with {ADOPT!r} / {ADOPT_EN!r} or with "
+                     f"{OVERRIDE!r} / {OVERRIDE_EN!r} followed by the reason")
 
 
 def _after(answer: str, labels: Sequence[str]) -> str | None:

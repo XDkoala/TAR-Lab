@@ -21,7 +21,7 @@ from tar_lab.evals import trust
 from tar_lab.memory.store import Memory, tokens
 from tar_lab.orchestration import projects
 from tar_lab.orchestration.kernel import Kernel, Project
-from tar_lab.orchestration.lab import ADOPT, OVERRIDE, Lab, digest_lines
+from tar_lab.orchestration.lab import OVERRIDE, Lab, digest_lines
 
 from .test_kernel import FakeExecutor
 from .test_lab import CHARTER, Clock, FakeModel, approve_topic, decision, make_lab, order
@@ -218,6 +218,8 @@ def test_stage_follows_the_role_and_a_declaration_only_moves_it_later() -> None:
                               "deliverables": ["code/train.py"]}) == "experiment"
     assert autonomy.stage_of({"role": "engineer", "deliverables": [
         "results/design_check/arms.json", "reports/design_check.md"]}) == "topic"
+    assert autonomy.stage_of({"role": "engineer",  # a report is not a design check
+                              "deliverables": ["reports/ablation_results.md"]}) == "experiment"
     assert autonomy.stage_of({"role": "engineer", "stage": "review",
                               "deliverables": ["code/a.py"]}) == "experiment"
     assert autonomy.stage_of({"role": "writer", "stage": "review"}) == "survey"
@@ -270,6 +272,9 @@ def test_users_own_plan_is_reviewed_before_the_gated_work(tmp_path: Path) -> Non
     assert "experiment_plan" in lab._gate("experiment", charter)
     with pytest.raises(ValueError):
         lab.reply(adopt.payload["qid"], OVERRIDE)  # not adopting needs a reason
+    for vague in ("好的，按审查改", "ok", "sounds right"):
+        with pytest.raises(ValueError):  # neither option: rejected, not logged as an override
+            lab.reply(adopt.payload["qid"], vague)
     lab.reply(adopt.payload["qid"], "不采纳：seeds are limited by the GPU budget")
     lab.step()
     [override] = lab._events("user.override")
@@ -315,9 +320,11 @@ def test_submitted_document_settles_the_point_after_review(tmp_path: Path) -> No
     charter = lab.charter()
     assert charter is not None and not lab.approved("claims", charter)
     steps(lab, 3)
-    lab.reply(f"h{e.seq}-reviewer-adopt", ADOPT)
+    lab.reply(f"h{e.seq}-reviewer-adopt", "adopt, thanks")
     lab.step()
     assert lab.approved("claims", charter) and not lab._events("user.override")
+    [answer] = lab._events("lab.human_review_answer")
+    assert answer.payload["adopted"] and answer.payload["reason"] == ""
     assert OVERRIDE  # the other option exists
 
 
