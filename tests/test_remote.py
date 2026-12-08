@@ -42,6 +42,7 @@ max_hours = 6
 
 def host(tmp_path: Path, **kw: Any) -> Host:
     remote = tmp_path / "remote"
+    kw.setdefault("watchdog_minutes", 0.0)  # no process left behind unless a test asks
     return Host("hy", "hy-4090", str(remote), "RTX 4090", "gpushare", kw.pop("usd", 0.3),
                 "2 CNY/h", shutdown_command=f"touch {tmp_path}/SHUTDOWN", **kw)
 
@@ -102,6 +103,41 @@ def test_transport_runs_jobs_moves_files_and_refuses_what_escapes(tmp_path: Path
     t.kill(long)
     time.sleep(0.5)
     assert t.job(long)["state"] == "stopped"
+
+
+def _until(cond: Any, seconds: float = 15) -> bool:
+    end = time.time() + seconds
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def test_watchdog_stops_an_abandoned_machine_but_never_a_running_job(tmp_path: Path) -> None:
+    t = local(host(tmp_path))
+    flag = tmp_path / "SHUTDOWN"
+    t.start_watchdog(3, every_seconds=1)
+    job = t.start_job("sleep 6")
+    time.sleep(4.5)  # out of touch for longer than the limit, but the job is running
+    assert not flag.exists()
+    assert _until(flag.exists)  # the job ended and nobody came back
+    assert "stopping" in (tmp_path / "remote/.tarlab/watchdog/log").read_text()
+    assert t.job(job, 1)["state"] == "finished"  # it was not interrupted
+
+
+def test_watchdog_leaves_a_machine_the_platform_keeps_contacting(tmp_path: Path) -> None:
+    t = local(host(tmp_path))
+    t.start_watchdog(3, every_seconds=1)
+    for _ in range(6):
+        t.contact()
+        time.sleep(1)
+    assert not (tmp_path / "SHUTDOWN").exists()
+    t.start_watchdog(3600, every_seconds=1)  # replaces the first one
+    time.sleep(4.5)
+    assert not (tmp_path / "SHUTDOWN").exists()
+    pid = int((tmp_path / "remote/.tarlab/watchdog/pid").read_text())
+    subprocess.run(["kill", "-TERM", "--", f"-{pid}"], check=False)
 
 
 def test_unreachable_machine_is_an_error(tmp_path: Path) -> None:
@@ -309,10 +345,69 @@ def test_the_step_that_finishes_the_project_stops_the_machine(tmp_path: Path) ->
     assert "finished" in ended.payload["reason"] and (tmp_path / "SHUTDOWN").exists()
 
 
+def test_lease_starts_the_watchdog_and_the_loop_keeps_in_touch(tmp_path: Path) -> None:
+    clock = Clock()
+    calls: list[str] = []
+
+    class Spy(Transport):
+        def start_watchdog(self, quiet_seconds: float, every_seconds: float = 60) -> None:
+            calls.append(f"watchdog {quiet_seconds:g}")
+
+        def contact(self) -> None:
+            calls.append("contact")
+
+    h = host(tmp_path, idle_minutes=0.0, watchdog_minutes=40.0)
+    model = FakeModel([decision([remote_order()]), decision(), decision(), decision()])
+    lab, _sent = make_lab(tmp_path, model, [WorkResult("done", "trained")], clock=clock,
+                          remote_hosts={"hy": h},
+                          remote_transport=lambda x: Spy(x, prefix=("bash", "-c")))
+    approve_topic(lab)
+    lab.step()
+    [q] = [q for q in lab.questions().values() if q.payload.get("purpose") == "remote_start"]
+    assert "失联" in q.payload["text"] and "40 分钟" in q.payload["text"]
+    lab.reply(q.payload["qid"], STARTED)
+    lab.step()
+    [started] = lab._events(LEASE_STARTED)
+    assert started.payload["lease"]["meta"]["watchdog"] == "40 min"
+    assert calls == ["watchdog 2400"]
+    lab.step()
+    assert "contact" not in calls  # under a quarter of the period since the lease began
+    clock.offset = timedelta(minutes=11)
+    lab.step()
+    lab.step()
+    assert calls.count("contact") == 1
+    clock.offset = timedelta(minutes=22)
+    lab.step()
+    assert calls.count("contact") == 2
+
+
+def test_prepaid_machines_get_no_watchdog(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    class Spy(Transport):
+        def start_watchdog(self, quiet_seconds: float, every_seconds: float = 60) -> None:
+            calls.append("watchdog")
+
+    h = host(tmp_path, billing="prepaid")
+    lab, _sent = make_lab(tmp_path, FakeModel([decision([remote_order()]), decision()]),
+                          [WorkResult("done", "trained")], clock=Clock(),
+                          remote_hosts={"hy": h},
+                          remote_transport=lambda x: Spy(x, prefix=("bash", "-c")))
+    approve_topic(lab)
+    lab.step()
+    [q] = [q for q in lab.questions().values() if q.payload.get("purpose") == "remote_start"]
+    lab.reply(q.payload["qid"], STARTED)
+    lab.step()
+    assert lab._events(LEASE_STARTED) and calls == []
+
+
 def test_negative_idle_minutes_is_a_config_error(tmp_path: Path) -> None:
     path = tmp_path / "remote.toml"
     path.write_text(CONFIG.replace("idle_minutes = 15", "idle_minutes = -1"))
     with pytest.raises(RemoteError, match="idle_minutes"):
+        config.load(path)
+    path.write_text(CONFIG + "watchdog_minutes = -5\n")
+    with pytest.raises(RemoteError, match="watchdog_minutes"):
         config.load(path)
 
 

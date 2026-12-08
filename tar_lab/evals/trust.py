@@ -18,7 +18,7 @@
   proposes to merge, which contradictions it lists, and what it merges that it should not.
   Uses a model.
 
-Each case set lives in ``data/``. Cases are only ever added (every set grew after 0.2.2,
+Each case set lives in ``data/``. Cases are only ever added (every set grew after 0.2.3,
 with two more rigor categories), so a result names the version it was measured on; results
 on different versions of a set do not compare.
 """
