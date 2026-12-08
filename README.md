@@ -224,6 +224,9 @@ Undermind 不可用时，Agent 用 `literature` 工具查 OpenAlex、Semantic Sc
 
 ## 版本
 
+- **0.2.1**：科研记忆用于实际科研。
+  - 新功能：研究者画像（`tarlab memory profile`，立项、决策和相关工单整份附上）；导入自己的笔记、文档、论文和代码仓库（`tarlab memory import`，可 `--dry-run`，用户逐条确认）；由模型跨语言挑选相关条目并说明原因；主 Agent 写明用了哪几条记忆（`memory_used`），选题报告写与以往工作的关系，审稿对照已记录的失败；记忆效果评测（`tarlab eval trust --only memory`）。
+  - 修复：记忆起草和挑选的花费计入主 Agent 花费；导入按文档、汇总表优先读取，支持 GBK；导入时的密钥遮蔽覆盖更多写法，Notebook 不读输出；记忆目录在 Git 仓库里时提醒。
 - **0.2.0**：第二版（需求文档 §16）。
   - 新功能：可调自主度（`autonomous` / `checkpoints` / `human`，新增 `claims` 审批点，审批点由程序强制）；AI 审查用户自己的决定；跨项目科研记忆；从账本导出 AI 使用声明；决策简报；新入口（论文、审稿意见、查新、搁置课题）；可信功能评测集（`tarlab eval trust`）。
   - 修复：FIX-011（wheel 缺会场模板）、FIX-012（主 Agent 放宽立项书、标错阶段绕过闸门）、FIX-013（“自己作答”判断、审查采纳超时、记忆容错、声明指纹、复现入口）、FIX-014（设计核查豁免过宽、采纳回复只认原文），详见 [缺陷记录](docs/system_defects_and_remediation_log.md)。
