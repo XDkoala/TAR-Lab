@@ -22,6 +22,12 @@ the group's is read by every member. Who may read and write is decided by the fi
 permissions on the two directories, not by this code; the rules here (only the author
 deletes or withdraws a shared entry) are conventions among people who can all write there.
 Entries are shared one by one, by the user; imports and their snapshots stay private.
+
+Keeping it useful as it grows: ``usage.jsonl`` in each directory counts how often an entry
+was shown to a project's agents and how often a decision said it used one; an entry a later
+entry overturns is marked stale with that entry's id; duplicates are merged into a new entry
+that names them, and stay on disk, hidden while the merged entry exists
+(``tar_lab.memory.tidy``; the drafts wait under ``reviews/``).
 """
 
 from __future__ import annotations
@@ -44,6 +50,9 @@ KINDS = ("literature", "decision", "failure", "negative_result", "baseline", "co
 SCOPES = ("private", "group")
 PROFILE = "profile.md"
 IMPORTS = "imports"
+REVIEWS = "reviews"
+USAGE = "usage.jsonl"
+_RECORD = {IMPORTS: "import.json", REVIEWS: "review.json"}
 # While the memory has at most this many entries, every entry is a candidate for the model
 # to pick from, so a query in one language finds entries written in another.
 WHOLE_MEMORY = 80
@@ -92,6 +101,8 @@ class Entry:
     scope: str = "private"  # "private" | "group": which directory it was read from
     shared: str = ""  # when it was put in the group's memory
     stale_by: str = ""  # who marked it stale
+    overturned_by: str = ""  # the entry whose results made it stale, when there is one
+    merged_into: str = ""  # the entry that replaced it; hidden while that entry exists
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -106,7 +117,8 @@ class Entry:
                  if isinstance(data, dict) else {})
         wrong = [f"`{n}` must be a string" for n in ("id", "kind", "title", "text", "created",
                                                       "status", "stale_reason", "origin", "author",
-                                                      "scope", "shared", "stale_by")
+                                                      "scope", "shared", "stale_by",
+                                                      "overturned_by", "merged_into")
                  if n in known and not isinstance(known[n], str)]
         wrong += [f"`{n}` must be {what}" for n, kinds, what in (
             ("project", dict, "an object"), ("sources", list | tuple, "a list"),
@@ -121,7 +133,10 @@ class Entry:
 
     def line(self, width: int = 400) -> str:
         by = f" by {self.stale_by}" if self.stale_by and self.scope == "group" else ""
-        stale = f" STALE{by} ({self.stale_reason})" if self.status == "stale" else ""
+        see = f"; see {self.overturned_by}" if self.overturned_by else ""
+        stale = f" STALE{by} ({self.stale_reason}{see})" if self.status == "stale" else ""
+        if self.merged_into:
+            stale += f" MERGED into {self.merged_into}"
         where = self.project.get("title") or self.project.get("root", "")
         if self.origin == "user":
             where = f"user material: {where}"
@@ -196,7 +211,8 @@ class Memory:
         (project, import snapshot), which are not copied: each names who holds it."""
         author = entry.author or self.user
         return replace(entry, scope="group", shared=now, author=author, sources=tuple(
-            {**s, "holder": s.get("holder") or author} for s in entry.sources))
+            s if "merged" in s else {**s, "holder": s.get("holder") or author}
+            for s in entry.sources))
 
     def _write(self, entry: Entry, keep: dict[str, Any] | None = None) -> None:
         """Write ``entry`` where its scope says, keeping the fields of ``keep`` (the file as
@@ -225,9 +241,10 @@ class Memory:
         scope, path = self._path(entry_id)
         return self._read(path, scope)[0]
 
-    def entries(self, *, stale: bool = True) -> list[Entry]:
+    def entries(self, *, stale: bool = True, merged: bool = False) -> list[Entry]:
         """Every readable entry, the user's own and the group's; files that cannot be read
-        are skipped and listed in ``problems``, as are fields this version ignores."""
+        are skipped and listed in ``problems``, as are fields this version ignores. Entries
+        merged into another that still exists are left out unless ``merged``."""
         self.problems = [f"warning: {w}" for w in self.warnings()]
         found: dict[str, Entry] = {}
         for scope, where in self._dirs():
@@ -243,15 +260,17 @@ class Memory:
                 if extra := sorted(set(raw) - set(Entry.__dataclass_fields__)):
                     self.problems.append(f"{name}: ignored unknown fields {', '.join(extra)}")
                 found.setdefault(entry.id, entry)
-        return sorted((e for e in found.values() if stale or e.status == "active"),
-                      key=lambda e: e.created)
+        return sorted((e for e in found.values() if (stale or e.status == "active")
+                       and (merged or e.merged_into not in found)), key=lambda e: e.created)
 
-    def retire(self, entry_id: str, reason: str) -> Entry:
-        """Mark an entry overturned by later results; it stays, flagged, with the reason and
-        who flagged it. Any member may flag a group entry."""
+    def retire(self, entry_id: str, reason: str, by_entry: str = "") -> Entry:
+        """Mark an entry overturned by later results; it stays, flagged, with the reason, who
+        flagged it and the entry that records the new result (``by_entry``), if any. Any
+        member may flag a group entry."""
         scope, path = self._path(entry_id)
         current, raw = self._read(path, scope)
-        entry = replace(current, status="stale", stale_reason=reason.strip(), stale_by=self.user)
+        entry = replace(current, status="stale", stale_reason=reason.strip(), stale_by=self.user,
+                        overturned_by=by_entry)
         self._write(entry, keep=raw)
         return entry
 
@@ -317,7 +336,60 @@ class Memory:
         return self.search(query, limit)
 
     def export(self) -> list[dict[str, Any]]:
-        return [e.to_dict() for e in self.entries()]
+        return [e.to_dict() for e in self.entries(merged=True)]
+
+    # ---- how the entries are used -----------------------------------------------------
+
+    def note_use(self, ids: Iterable[str], what: str, project: Path | None = None, *,
+                 title: str = "", how: Mapping[str, str] | None = None) -> None:
+        """Count entries ``shown`` to a project's agents or ``used`` by a decision, in the
+        usage log of the directory each entry lives in. The group's log names the user and a
+        hash of the project, not the project's title or how the entry was used. A log that
+        cannot be written is a problem to report, never an error."""
+        now = datetime.now(UTC).isoformat(timespec="seconds")
+        key = hashlib.sha256(str(project).encode()).hexdigest()[:12] if project else ""
+        lines: dict[str, list[str]] = {}
+        for i in dict.fromkeys(ids):
+            try:
+                scope, _ = self._path(i)
+            except KeyError:
+                continue
+            record = {"id": i, "what": what, "when": now, "project": key, "user": self.user}
+            if scope == "private":
+                record.update(title=title, how=(how or {}).get(i, ""))
+            lines.setdefault(scope, []).append(json.dumps(record, ensure_ascii=False) + "\n")
+        for scope, records in lines.items():
+            try:
+                with (self._dir(scope) / USAGE).open("a", encoding="utf-8") as log:
+                    log.write("".join(records))
+            except OSError as exc:
+                self.problems.append(f"{USAGE}: not written ({exc})")
+
+    def usage(self) -> dict[str, dict[str, Any]]:
+        """Per entry id: times ``shown`` and ``used``, in how many projects each
+        (``shown_projects``, ``used_projects``), and when last (``last``)."""
+        seen: dict[str, dict[str, Any]] = {}
+        for _, where in self._dirs():
+            try:
+                lines = (where / USAGE).read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError):
+                continue
+            for line in lines:
+                try:
+                    r = json.loads(line)
+                    i, what = str(r["id"]), str(r["what"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if what not in ("shown", "used"):
+                    continue
+                s = seen.setdefault(i, {"shown": 0, "used": 0, "last": "",
+                                        "_shown": set(), "_used": set()})
+                s[what] += 1
+                s[f"_{what}"].add(r.get("project", ""))
+                s["last"] = max(s["last"], str(r.get("when", "")))
+        return {i: {"shown": s["shown"], "used": s["used"], "last": s["last"],
+                    "shown_projects": len(s["_shown"]), "used_projects": len(s["_used"])}
+                for i, s in seen.items()}
 
     def warnings(self) -> list[str]:
         """Problems with where the memory lives: inside a Git work tree its entries (the
@@ -392,34 +464,38 @@ class Memory:
                   "snapshot_sha256": hashlib.sha256(material.encode()).hexdigest(),
                   "files": list(files), "notes": list(notes), "drafts": items,
                   **dict(meta or {})}
-        self._write_import(record)
+        self._save(IMPORTS, record)
         return import_id
 
-    def _write_import(self, record: dict[str, Any]) -> None:
-        path = self.root / IMPORTS / record["id"] / "import.json"
+    def _save(self, kind: str, record: dict[str, Any]) -> None:
+        path = self.root / kind / record["id"] / _RECORD[kind]
+        path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(path)
 
-    def imports(self) -> list[dict[str, Any]]:
+    def _records(self, kind: str) -> list[dict[str, Any]]:
         out = []
-        for path in sorted((self.root / IMPORTS).glob("i*/import.json")):
+        for path in sorted((self.root / kind).glob(f"*/{_RECORD[kind]}")):
             try:
                 out.append(json.loads(path.read_text(encoding="utf-8")))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self.problems.append(f"{path.parent.name}/import.json: skipped ({exc})")
+                self.problems.append(f"{path.parent.name}/{path.name}: skipped ({exc})")
         return out
+
+    def _pending(self, kind: str, draft_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        for record in self._records(kind):
+            for d in record["drafts"]:
+                if d["draft_id"] == draft_id and d["state"] == "pending":
+                    return record, d
+        raise KeyError(f"no pending {'import' if kind == IMPORTS else 'merge'} draft {draft_id}")
+
+    def imports(self) -> list[dict[str, Any]]:
+        return self._records(IMPORTS)
 
     def import_drafts(self) -> list[dict[str, Any]]:
         return [{**d, "import": r["id"], "import_title": r["title"]}
                 for r in self.imports() for d in r["drafts"]]
-
-    def _import_draft(self, draft_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
-        for record in self.imports():
-            for d in record["drafts"]:
-                if d["draft_id"] == draft_id and d["state"] == "pending":
-                    return record, d
-        raise KeyError(f"no pending import draft {draft_id}")
 
     def accept_import(self, draft_id: str, *, scope: str = "private", **edits: Any) -> str:
         """Store an import draft (optionally edited: kind, title, text, tags), in the user's
@@ -427,7 +503,7 @@ class Memory:
         the files its evidence points to (else all the import read) with their hashes, and
         the snapshot; the profile draft is appended to ``profile.md``. Returns the entry id,
         or "profile"."""
-        record, draft = self._import_draft(draft_id)
+        record, draft = self._pending(IMPORTS, draft_id)
         self._dir(scope)
         draft.update({k: v for k, v in edits.items() if v is not None})
         if draft["kind"] == "profile":
@@ -448,13 +524,81 @@ class Memory:
                                 sources, draft.get("tags", []), origin="user",
                                 scope=scope).id
         draft.update(state="accepted", entry_id=entry_id)
-        self._write_import(record)
+        self._save(IMPORTS, record)
         return entry_id
 
     def reject_import(self, draft_id: str) -> None:
-        record, draft = self._import_draft(draft_id)
+        record, draft = self._pending(IMPORTS, draft_id)
         draft["state"] = "rejected"
-        self._write_import(record)
+        self._save(IMPORTS, record)
+
+    # ---- merging duplicates -----------------------------------------------------------
+
+    def record_tidy(self, merges: Sequence[dict[str, Any]], conflicts: Sequence[dict[str, Any]],
+                    notes: Sequence[str] = (), meta: Mapping[str, Any] | None = None) -> str:
+        """Keep a review of the memory: the proposed merges (drafts, which wait for the
+        user) and the contradictions it found (for the user to settle); returns its id."""
+        review_id = f"t{datetime.now(UTC):%Y%m%d%H%M%S}{secrets.token_hex(2)}"
+        self._save(REVIEWS, {
+            "id": review_id, "created": datetime.now(UTC).isoformat(timespec="seconds"),
+            "drafts": [{"draft_id": f"{review_id}-{i}", "state": "pending", "entry_id": None,
+                        **m} for i, m in enumerate(merges, 1)],
+            "conflicts": list(conflicts), "notes": list(notes), **dict(meta or {})})
+        return review_id
+
+    def reviews(self) -> list[dict[str, Any]]:
+        return self._records(REVIEWS)
+
+    def merge_drafts(self) -> list[dict[str, Any]]:
+        return [{**d, "review": r["id"]} for r in self.reviews() for d in r["drafts"]]
+
+    def accept_merge(self, draft_id: str, **edits: Any) -> str:
+        """Store a merge draft (optionally edited: kind, title, text, tags) as a new entry in
+        the scope of the entries it replaces. The new entry carries their sources and names
+        them; they stay on disk marked ``merged_into`` and are hidden while the new entry
+        exists (deleting it brings them back). Returns the new entry's id."""
+        record, draft = self._pending(REVIEWS, draft_id)
+        draft.update({k: v for k, v in edits.items() if v is not None})
+        live = {e.id: e for e in self.entries(stale=False)}
+        if gone := [i for i in draft["merges"] if i not in live]:
+            raise ValueError(f"{', '.join(gone)} changed since this merge was proposed "
+                             "(deleted, marked stale or merged); reject the draft and tidy "
+                             "again")
+        olds = [live[i] for i in draft["merges"]]
+        if len({e.scope for e in olds}) > 1:
+            raise ValueError("the entries are no longer in the same memory (one was shared "
+                             "or withdrawn); reject the draft and tidy again")
+        same_project = len({json.dumps(e.project, sort_keys=True) for e in olds}) == 1
+        titles = dict.fromkeys(e.project.get("title") or e.project.get("root", "") for e in olds)
+        sources: list[dict[str, Any]] = [
+            {"merged": e.id, "title": e.title, "author": e.author, "created": e.created}
+            for e in olds]
+        sources += _unique(s for e in olds for s in e.sources)
+        new = self.add(draft["kind"], draft["title"], draft["text"],
+                       dict(olds[0].project) if same_project
+                       else {"title": "; ".join(filter(None, titles))},
+                       sources, draft.get("tags", []), scope=olds[0].scope,
+                       origin=olds[0].origin if len({e.origin for e in olds}) == 1 else "project")
+        for e in olds:
+            _, path = self._path(e.id)
+            current, raw = self._read(path, e.scope)
+            self._write(replace(current, merged_into=new.id), keep=raw)
+        draft.update(state="accepted", entry_id=new.id)
+        self._save(REVIEWS, record)
+        return new.id
+
+    def reject_merge(self, draft_id: str) -> None:
+        record, draft = self._pending(REVIEWS, draft_id)
+        draft["state"] = "rejected"
+        self._save(REVIEWS, record)
+
+
+def _unique(items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if item not in out:
+            out.append(item)
+    return out
 
 
 def brief(entries: Sequence[Entry], heading: str = "Research memory",

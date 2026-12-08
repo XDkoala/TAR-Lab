@@ -57,9 +57,12 @@ CHARTER_FIELDS = ("budget_usd", "deadline_hours", "approval_points", "target_ven
 CHANGE_SCHEMA = _obj({"field": {"type": "string", "enum": list(CHARTER_FIELDS)},
                       "value": _STR})
 # A lesson for the research memory, drafted by the main agent; the user confirms it.
-# ``evidence``: work-order ids and workspace paths it rests on.
+# ``evidence``: work-order ids and workspace paths it rests on. ``overturns``: the id of a
+# memory entry this project's results contradict ("" if none); confirming the lesson marks
+# that entry stale.
 MEMORY_SCHEMA = _obj({"kind": {"type": "string", "enum": list(MEMORY_KINDS)},
-                      "title": _STR, "text": _STR, "tags": _STRS, "evidence": _STRS})
+                      "title": _STR, "text": _STR, "tags": _STRS, "evidence": _STRS,
+                      "overturns": _STR})
 MEMORIES_SCHEMA = _obj({"memories": {"type": "array", "items": MEMORY_SCHEMA}})
 # Which memory entries shaped a decision, and how (requirements §10: the memory must be used).
 MEMORY_USE_SCHEMA = _obj({"id": _STR, "how": _STR})
@@ -133,6 +136,10 @@ Rules:
   `memories` with what a later project should know: decisions and why, failed experiments
   and negative results, reusable baselines, configs and scripts with their sources and
   licenses, review feedback, pitfalls. Each entry names its `evidence` (order ids, paths).
+  When this project's results contradict a memory entry you were shown (it said an approach
+  fails and here it worked, or the reverse, under comparable conditions), write the new
+  result as an entry and set its `overturns` to the old entry's id; leave `overturns` empty
+  otherwise, also when the conditions differ too much to compare.
   The user confirms each one. Leave `memories` empty otherwise.
 - Venue ranks, deadlines and page limits come from the venue facts the platform gives you
   (public data: ccfddl deadlines, the CCF 7th edition list, official templates), never from
@@ -362,8 +369,10 @@ Project state (from the ledger):
 Write the entries a later project of this user should find in the research memory: the
 decisions and why, failed experiments and negative results, reusable baselines, configs
 and scripts (with sources and licenses), review feedback and pitfalls. Only what this
-project actually showed; each entry names its `evidence` (order ids, workspace paths). Write
-in the charter's report language. Return no entries if there is nothing worth keeping."""
+project actually showed; each entry names its `evidence` (order ids, workspace paths). Set
+`overturns` to the id of a memory entry listed above that this project's results contradict
+under comparable conditions, else leave it empty. Write in the charter's report language.
+Return no entries if there is nothing worth keeping."""
         data, usage = self.model.ask(prompt, MEMORIES_SCHEMA, cwd=self.root, log_dir=log_dir)
         return list(data["memories"]), usage
 

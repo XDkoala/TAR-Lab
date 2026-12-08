@@ -402,6 +402,52 @@ def onboard(direction: str, language: str = "Chinese", memory: Memory | None = N
             "usage": asdict(pack.usage), "usd": estimate_usd(model, pack.usage)}
 
 
+def tidy_memory(language: str = "Chinese", memory: Memory | None = None) -> dict[str, Any]:
+    """Have the main agent's model look for duplicates and contradictions in the memory; the
+    merges it proposes wait for the user (``accept_merge``). Blocks for the model."""
+    from tar_lab.memory import tidy
+    from tar_lab.memory.recall import JsonModel as RecallModel
+
+    memory = memory or Memory()
+    executors = registry.build()
+    main = registry.main_executor(executors)
+    with tempfile.TemporaryDirectory() as tmp:
+        review_id, usage = tidy.review(cast(RecallModel, executors[main]), memory,
+                                       language=language, log_dir=Path(tmp))
+    model = str(getattr(executors[main], "model", main))
+    record = next(r for r in memory.reviews() if r["id"] == review_id)
+    return {"review": review_id, "model": model, "usage": asdict(usage),
+            "usd": estimate_usd(model, usage), "conflicts": record["conflicts"],
+            "notes": record["notes"],
+            "drafts": [d for d in memory.merge_drafts() if d["review"] == review_id]}
+
+
+def memory_stats(memory: Memory | None = None) -> list[dict[str, Any]]:
+    """Every entry with how often it was shown to agents and used by decisions, most used
+    first."""
+    memory = memory or Memory()
+    usage = memory.usage()
+    none = {"shown": 0, "used": 0, "last": "", "shown_projects": 0, "used_projects": 0}
+    rows = [{"id": e.id, "kind": e.kind, "title": e.title, "scope": e.scope,
+             "author": e.author, "status": e.status, "created": e.created,
+             **usage.get(e.id, none)} for e in memory.entries()]
+    return sorted(rows, key=lambda r: (-r["used"], -r["shown"], r["created"]))
+
+
+def merge_drafts(memory: Memory | None = None) -> list[dict[str, Any]]:
+    return (memory or Memory()).merge_drafts()
+
+
+def accept_merge(draft_id: str, memory: Memory | None = None, **edits: Any) -> dict[str, Any]:
+    return {"draft_id": draft_id,
+            "entry_id": (memory or Memory()).accept_merge(draft_id, **edits)}
+
+
+def reject_merge(draft_id: str, memory: Memory | None = None) -> dict[str, Any]:
+    (memory or Memory()).reject_merge(draft_id)
+    return {"draft_id": draft_id, "state": "rejected"}
+
+
 def import_drafts(memory: Memory | None = None) -> list[dict[str, Any]]:
     return (memory or Memory()).import_drafts()
 

@@ -168,6 +168,10 @@ tarlab status projects/<项目> --json
     - 课题组画像：`tarlab memory profile --group [--set 文件]`，写组里的方向、共用的资源、放弃过的方向。它排在你自己的画像后面，一起交给 Agent。
     - 谁能读写由这两个目录的文件权限决定，平台不做登录和鉴权：能写课题组目录的人，绕过平台也能改里面的文件。“只有作者能删”是组内约定，不是安全措施。
   - **入门简报**：`tarlab memory onboard "<方向>" [--out 文件]`，给刚接手一个方向的人（新入组的同学，或隔了很久回来的你）。模型从记忆里挑出相关条目，写出做过什么、放弃过什么及原因、能复用什么、踩过的坑、先读什么、从哪里开始。每句话后面标出依据的条目，没有条目支持的话由程序删掉；末尾列出这些条目和作者，方便去问。模型不可用时按原样列出相关条目。简报和记忆一样只是线索。花费不计入任何项目，命令结束时显示。
+  - **保养**：记忆越积越多，要靠这三件事保持有用。
+    - **用了多少**：`tarlab memory stats` 列出每条记忆被交给 Agent 看过几次、被主 Agent 在决策里写明用上几次、涉及几个项目。从这个版本开始计数。计数存在记忆目录的 `usage.jsonl` 里；课题组那份只记是谁、哪一条，不记项目名称和怎么用的。平台不会因为一条记忆很少用到就自动降低它的优先级：一条失败记录一年没被用到，不等于它不对。要不要删、要不要标记过时，由你看了统计自己定。
+    - **被新结果推翻**：项目结束起草记忆时，如果这个项目的结果和某条给它看过的旧记忆相反，主 Agent 会在新条目的草稿上注明“推翻 <旧条目>”。你确认这条草稿时，旧条目同时被标记为过时，并指向新条目；只想存新条目、不动旧的，加 `--keep-old`。只有给这个项目的 Agent 看过的条目才能被这样推翻，其他编号由程序去掉。
+    - **合并重复、找出矛盾**：`tarlab memory tidy` 让模型通读有效的条目，提出哪几条记的是同一件事并写出合并后的条目，另外列出互相矛盾的条目。合并要你逐条确认（`tarlab memory accept <草稿>`）；确认后新条目带上原条目的全部出处，原条目留在磁盘上但不再出现（`tarlab memory list --all` 能看到），删掉新条目它们就恢复。矛盾只列出来，不由模型裁决，你用 `tarlab memory retire` 处理。自己的和课题组的条目不会互相合并。花费不计入任何项目，命令结束时显示。
   - 立项时相关的旧课题、失败经验和可复用的东西先告诉你，也交给主 Agent 起草问题和立项书；派工单时附上和工单相关的几条。项目结束时主 Agent 起草记忆条目（失败和中止的项目用 `tarlab memory draft` 补写），你用 `tarlab memory drafts/accept/reject` 逐条确认后才入库；每条都写明来自哪个项目、哪些工单的账本事件、哪些文件（带哈希）。记忆只是线索：论文里的数字和引用必须来自本项目的结果和真实文献。被后来的结果推翻的条目用 `tarlab memory retire <id> --reason ...` 标为过时，`delete` 真正删除。手工改坏的条目文件会被跳过，不影响其余记忆，平台会告诉你哪些文件要修；多出来的字段会被忽略并保留。从一篇论文出发的项目，复现工单（交付物路径都含 `reproduction`）不等选题审批，选题审批定的是改进方向。
 - **AI 使用声明和决策简报**：`tarlab disclose <项目> [--format generic|paper|thesis]` 只从账本生成声明：每个模型做了哪些环节、多少工单和 token、哪些决定是你做的（含超时默认）、哪些 AI 审查你没采纳及理由、封存核对和审稿；同时写出 `ai_disclosure.json` 和证据文件 `ai_disclosure_evidence.jsonl`（相关账本事件）。指纹列的是证据文件和论文文件的 SHA-256，并注明证据取自账本第几条事件为止，可以从账本重新生成证据文件核对；账本本身一直在追加，所以不给它算指纹。引用核验不记入账本，声明里会说明要附上 `tarlab refs check` 的输出。立项书的 `digest_hours`（默认 24，0 关闭）控制决策简报：到时间就汇总进展、花费、异常和等你决定的事发给你，没有新内容也没有待决事项就不发。
 - **不只从一个想法开始**：`tarlab new <目录> "<说明>" --from paper|review|novelty|shelved --input <文件、目录、URL 或 arXiv 号>`。`paper` 先复现再改进（`reports/reproduction.md`），`review` 按审稿意见补实验、改论文（`reports/review_response.md`），`novelty` 只做查新（`reports/novelty_report.md`，是给查新员的草稿），`shelved` 把旧项目目录整理成 `inputs/shelved_project.md`（立项书、工单和结果、结束原因、它的记忆条目），先写复盘和继续或放弃的建议。输入文件复制到 `workspace/inputs/`。
@@ -203,6 +207,8 @@ uv run tarlab memory import ~/code/old-project notes.md --note "去年的门钥�
 uv run tarlab memory drafts [<项目>]                   # 记忆草稿（不带项目是导入的）；accept/reject/draft
 uv run tarlab memory share <条目>                      # 移进课题组记忆（需要 TARLAB_GROUP_MEMORY_DIR）；unshare 收回
 uv run tarlab memory onboard "轻量世界模型" --out 入门简报.md
+uv run tarlab memory stats                             # 每条记忆被看过、被用上几次
+uv run tarlab memory tidy                              # 找重复和矛盾；合并要逐条 accept
 uv run tarlab disclose <项目> --format thesis          # 从账本导出 AI 使用声明和证据
 uv run tarlab eval trust --out trust.json              # 可信功能评测集
 ```

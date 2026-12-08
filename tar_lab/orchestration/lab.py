@@ -423,6 +423,7 @@ class Lab:
         self.ledger.append("memory.recalled", None, {
             "query": idea[:2000], **got.record(), "text": text,
             **self._pick_usage(got.usage, agent)})
+        self._note_memory([e.id for e in got.entries], "shown")
         self._memory_problems()
         return text
 
@@ -662,9 +663,24 @@ class Lab:
         return {i for e in self._events("memory.recalled", "memory.attached")
                 for i in e.payload.get("ids", [])}
 
+    def _note_memory(self, ids: Sequence[str], what: str,
+                     how: Mapping[str, str] | None = None) -> None:
+        """Count these entries as shown to, or used by, this project (the memory's own log)."""
+        if self.memory is not None and ids:
+            charter, root = self.charter(), self.kernel.project.root
+            self.memory.note_use(ids, what, root, how=how,
+                                 title=charter.title if charter else root.name)
+
     def _record_drafts(self, drafts: list[dict[str, Any]], seq: int | None) -> list[str]:
+        """Drafts wait for the user. One may overturn only an entry this project's agents
+        were shown; any other id is dropped from it."""
         start = len([d for e in self._events("memory.drafted") for d in e.payload["drafts"]])
-        items = [{"draft_id": f"d{start + i}", **d} for i, d in enumerate(drafts, 1)]
+        shown = self._shown_memory()
+        items = []
+        for i, d in enumerate(drafts, 1):
+            target = str(d.get("overturns", "")).strip("[] ")
+            items.append({"draft_id": f"d{start + i}", **d,
+                          "overturns": target if target in shown else ""})
         self.ledger.append("memory.drafted", None, {"decision_seq": seq, "drafts": items})
         return [d["draft_id"] for d in items]
 
@@ -680,6 +696,20 @@ class Lab:
         self.ledger.append("pi.memory", None, {"usage": asdict(usage), "model": model,
                                                "count": len(drafts)})
         return self._record_drafts(drafts, None)
+
+    def _memory_titles(self, ids: Sequence[str]) -> list[str]:
+        """One short line per entry (kind, title, stale or not), so the main agent can say
+        which it used and which the results overturn; entries deleted since are left out."""
+        out = []
+        if self.memory is not None:
+            for i in ids:
+                try:
+                    e = self.memory.get(i)
+                except (KeyError, ValueError):
+                    continue
+                out.append(f"- [{e.id}] {e.kind}{' (stale)' if e.status == 'stale' else ''}: "
+                           f"{e.title[:160]}")
+        return out
 
     def memory_drafts(self) -> list[dict[str, Any]]:
         """Every draft with its ``state``: pending, accepted (with ``entry_id``) or rejected."""
@@ -712,9 +742,17 @@ class Lab:
             {"title": charter.title if charter else "", "root": str(root),
              "ledger": str(self.ledger.path)},
             self._sources(draft.get("evidence", [])), draft.get("tags", []), scope=scope)
+        overturned = ""
+        if (target := draft.get("overturns")):
+            try:
+                overturned = self.memory.retire(
+                    target, f"{entry.title} ({charter.title if charter else root.name})",
+                    by_entry=entry.id).id
+            except (KeyError, ValueError):
+                pass  # deleted (or broken) since the draft was written
         self.ledger.append("memory.accepted", None, {
             "draft_id": draft_id, "entry_id": entry.id, "scope": entry.scope,
-            "author": entry.author})
+            "author": entry.author, "overturned": overturned})
         return entry.id
 
     def reject_memory(self, draft_id: str) -> None:
@@ -1335,6 +1373,7 @@ class Lab:
             self.ledger.append("memory.attached", oid, {
                 "ids": [e.id for e in entries], "method": picked.get("method", "model")
                 if picked else "keywords"})
+            self._note_memory([e.id for e in entries], "shown")
         self._memory_problems()
 
     def _model_name(self, executor: str) -> str:
@@ -1763,9 +1802,12 @@ class Lab:
             self._record_drafts(list(decision.memories), seq)
         if decision.memory_used:
             shown = self._shown_memory()
-            self.ledger.append("memory.used", None, {"decision_seq": seq, "uses": [
-                {"id": str(u.get("id", "")), "how": str(u.get("how", ""))[:1000],
-                 "shown": str(u.get("id", "")) in shown} for u in decision.memory_used]})
+            uses: list[dict[str, Any]] = [{
+                "id": str(u.get("id", "")), "how": str(u.get("how", ""))[:1000],
+                "shown": str(u.get("id", "")) in shown} for u in decision.memory_used]
+            self.ledger.append("memory.used", None, {"decision_seq": seq, "uses": uses})
+            self._note_memory([u["id"] for u in uses if u["shown"]], "used",
+                              {u["id"]: u["how"] for u in uses})
         if decision.charter_changes:
             direct, confirm, rejected = _classify_changes(charter, decision.charter_changes)
             if direct or rejected:
@@ -1867,7 +1909,8 @@ class Lab:
                           - set(recalled[-1].payload["ids"] if recalled else ()))
         if attached:
             lines += ["## Research-memory entries attached to work orders",
-                      f"{', '.join(attached)} (`tarlab memory show <id>`)."]
+                      f"{', '.join(attached)} (`tarlab memory show <id>`).",
+                      *self._memory_titles(attached)]
         drafts = self.memory_drafts()
         if drafts:
             pending_drafts = sum(1 for d in drafts if d["state"] == "pending")

@@ -479,6 +479,14 @@ def build_parser() -> argparse.ArgumentParser:
                             ).add_subparsers(dest="command", required=True)
     mem_list = mem.add_parser("list", help="every entry")
     mem_list.add_argument("--json", action="store_true")
+    mem_list.add_argument("--all", action="store_true",
+                          help="also entries merged into another one")
+    mem_stats = mem.add_parser("stats", help="how often each entry was shown to agents and "
+                                             "used by decisions")
+    mem_stats.add_argument("--json", action="store_true")
+    mem.add_parser("tidy", help="let the main agent's model look for duplicates (merges wait "
+                                "for you) and contradictions (listed for you to settle)"
+                   ).add_argument("--lang", default="Chinese")
     mem.add_parser("search", help="entries matching a query (keywords)").add_argument("query")
     mem_recall = mem.add_parser("recall", help="the entries the main agent's model picks for "
                                                "a piece of work, with why (as at intake)")
@@ -516,21 +524,24 @@ def build_parser() -> argparse.ArgumentParser:
     mem.add_parser("export", help="all entries as JSON lines").add_argument(
         "file", type=Path, nargs="?")
     mem.add_parser("drafts", help="drafts waiting for you: a project's, or (without a "
-                                  "project) those of your imports").add_argument(
+                                  "project) those of your imports and merges").add_argument(
         "project", type=Path, nargs="?")
     mem.add_parser("draft", help="let the main agent draft entries now (any project state)"
                    ).add_argument("project", type=Path)
     for name, help_text in (("accept", ("store a draft in the memory: PROJECT DRAFT_ID, or "
-                                        "an import's DRAFT_ID alone")),
+                                        "an import's or merge's DRAFT_ID alone")),
                             ("reject", "discard a draft (same arguments)")):
         cmd = mem.add_parser(name, help=help_text)
-        cmd.add_argument("target", help="the project, or an import draft id")
+        cmd.add_argument("target", help="the project, or an import or merge draft id")
         cmd.add_argument("draft_id", nargs="?")
         if name == "accept":
             cmd.add_argument("--title")
             cmd.add_argument("--text")
             cmd.add_argument("--share", action="store_true",
                              help="store it in the group's memory instead of your own")
+            cmd.add_argument("--keep-old", action="store_true",
+                             help="store a project's draft without marking the entry it "
+                                  "overturns stale")
     disc = groups.add_parser("disclose", help="write the AI-use statement and its evidence "
                                               "from the ledger")
     disc.add_argument("project", type=Path)
@@ -990,7 +1001,7 @@ def _memory_command(args: argparse.Namespace) -> int:
     memory = Memory()
     try:
         if args.command == "list":
-            entries = memory.entries()
+            entries = memory.entries(merged=args.all)
             if args.json:
                 _print_json([e.to_dict() for e in entries])
             else:
@@ -1004,6 +1015,36 @@ def _memory_command(args: argparse.Namespace) -> int:
         elif args.command == "delete":
             memory.delete(args.id)
             print(f"Deleted {args.id}.")
+        elif args.command == "stats":
+            rows = projects.memory_stats(memory)
+            if args.json:
+                _print_json(rows)
+            else:
+                print("used  shown  projects  last used or shown  entry")
+                for r in rows:
+                    print(f"{r['used']:4}  {r['shown']:5}  {r['shown_projects']:8}  "
+                          f"{r['last'][:10] or '-':18}  [{r['id']}] {r['kind']}"
+                          f"{' (stale)' if r['status'] == 'stale' else ''}: {r['title'][:80]}")
+                never = sum(1 for r in rows if not r["shown"])
+                print(f"{len(rows)} entries; {never} never shown to a project, "
+                      f"{sum(1 for r in rows if r['shown'] and not r['used'])} shown but never "
+                      "named by a decision. Counting started with this version.")
+        elif args.command == "tidy":
+            out = projects.tidy_memory(args.lang, memory)
+            cost = f"${out['usd']:.2f}" if out["usd"] is not None else "unpriced"
+            print(f"Review {out['review']} ({out['model']}, {cost}): {len(out['drafts'])} "
+                  f"merges proposed, {len(out['conflicts'])} contradictions.")
+            _print_drafts(out["drafts"])
+            for c in out["conflicts"]:
+                print(f"contradiction between {', '.join(c['ids'])}: {c['what']}")
+            for note in out["notes"]:
+                print(f"note: {note}")
+            if out["drafts"]:
+                print("Merge or leave each: `tarlab memory accept <draft id>` / `reject`; the "
+                      "merged entries stay on disk (`tarlab memory list --all`).")
+            if out["conflicts"]:
+                print("Contradictions are yours to settle: `tarlab memory retire <id> --reason "
+                      "...` marks the one that no longer holds.")
         elif args.command == "share":
             print(f"Now in the group's memory ({memory.group}):\n{memory.share(args.id).line()}")
         elif args.command == "unshare":
@@ -1074,7 +1115,7 @@ def _memory_command(args: argparse.Namespace) -> int:
                 print(memory.profile() or f"No profile yet ({memory.profile_path}).")
         elif args.command == "drafts":
             if args.project is None:
-                _print_drafts(memory.import_drafts())
+                _print_drafts([*memory.import_drafts(), *memory.merge_drafts()])
             else:
                 _print_drafts(projects.memory_drafts(args.project))
         elif args.command == "draft":
@@ -1083,16 +1124,22 @@ def _memory_command(args: argparse.Namespace) -> int:
                   f"{args.project}`.")
         elif args.command == "accept":
             scope = "group" if args.share else "private"
-            if args.draft_id is None:
+            if args.draft_id is None and args.target.startswith("t"):
+                entry_id = memory.accept_merge(args.target, title=args.title, text=args.text)
+                args.share = memory.get(entry_id).scope == "group"
+            elif args.draft_id is None:
                 entry_id = memory.accept_import(args.target, scope=scope, title=args.title,
                                                 text=args.text)
             else:
-                entry_id = projects.accept_memory(Path(args.target), args.draft_id, scope=scope,
-                                                  title=args.title, text=args.text)["entry_id"]
+                entry_id = projects.accept_memory(
+                    Path(args.target), args.draft_id, scope=scope, title=args.title,
+                    text=args.text, overturns="" if args.keep_old else None)["entry_id"]
             print(f"Added to {memory.profile_path}." if entry_id == "profile"
                   else f"Stored as {entry_id} in {memory.group if args.share else memory.root}.")
         else:
-            if args.draft_id is None:
+            if args.draft_id is None and args.target.startswith("t"):
+                memory.reject_merge(args.target)
+            elif args.draft_id is None:
                 memory.reject_import(args.target)
             else:
                 projects.reject_memory(Path(args.target), args.draft_id)
@@ -1110,8 +1157,14 @@ def _memory_command(args: argparse.Namespace) -> int:
 def _print_drafts(drafts: Sequence[Mapping[str, Any]]) -> None:
     for d in drafts:
         tags = f"\n  tags: {', '.join(d.get('tags', []))}" if d.get("tags") else ""
+        if d.get("merges"):
+            rests = f"merges: {', '.join(d['merges'])} ({d.get('why', '')})"
+        else:
+            rests = f"evidence: {', '.join(d.get('evidence', [])) or '-'}"
+        if d.get("overturns"):
+            rests += f"\n  overturns: {d['overturns']} (marked stale when you accept)"
         print(f"[{d['draft_id']}] {d['state']:8} {d['kind']}: {d['title']}\n  "
-              f"{d['text'][:600]}{tags}\n  evidence: {', '.join(d.get('evidence', [])) or '-'}")
+              f"{d['text'][:600]}{tags}\n  {rests}")
     if not drafts:
         print("No drafts.")
 
