@@ -43,6 +43,7 @@ EVIDENCE_KINDS = frozenset({
     "intake.questions", "intake.answers", "intake.draft", "pi.decision", "pi.memory",
     "order.created", "order.finished", "order.reassigned", "user.question", "user.reply",
     "lab.human_input", "lab.human_review_answer", "user.override", "eval.sealed",
+    "lab.charter_proposal", "lab.charter_proposal_answer",
     "eval.verified", "review.same_family", "memory.attached", "memory.accepted"})
 HASHED = ("paper/main.pdf", "paper/main.tex", "paper/refs.bib")
 
@@ -112,6 +113,7 @@ def collect(events: Sequence[Event], orders: Mapping[str, OrderState],
                       "input_tokens": t.input_tokens, "output_tokens": t.output_tokens})
     replies = {e.payload["qid"]: e for e in events if e.kind == "user.reply"}
     decisions: list[dict[str, Any]] = []
+    agent_changes: list[dict[str, Any]] = []
     for e in events:
         if e.kind == "project.charter":
             c = Charter.from_dict(e.payload["charter"])
@@ -119,9 +121,15 @@ def collect(events: Sequence[Event], orders: Mapping[str, OrderState],
                               "detail": f"autonomy {c.autonomy}; approval points "
                                         f"{', '.join(c.approval_points) or 'none'}"})
         elif e.kind == "project.charter_changed":
-            decisions.append({"ts": e.ts.isoformat(), "what": "charter changed",
-                              "detail": json.dumps(e.payload.get("changes", []),
-                                                   ensure_ascii=False)})
+            # Events written before changes needed the user's yes carry no "by": a reply
+            # (``qid``) settled them, otherwise the main agent did.
+            by = e.payload.get("by") or ("user" if e.payload.get("qid") else "main_agent")
+            entry = {"ts": e.ts.isoformat(), "what": "charter changed",
+                     "detail": json.dumps(e.payload.get("changes", []), ensure_ascii=False)}
+            if by == "user":
+                decisions.append(entry)
+            elif e.payload.get("changes"):
+                agent_changes.append(entry)
         elif e.kind == "user.question" and e.payload.get("kind") == "approval":
             r = replies.get(e.payload["qid"])
             what = e.payload.get("point") or e.payload.get("purpose") or "approval"
@@ -154,7 +162,8 @@ def collect(events: Sequence[Event], orders: Mapping[str, OrderState],
                                        for i in e.payload["ids"]}),
         "reference_check_recorded": False,  # `tarlab refs check` runs outside the ledger
     }
-    return {"tools": tools, "human_decisions": decisions, "overrides": overrides,
+    return {"tools": tools, "human_decisions": decisions, "agent_charter_changes": agent_changes,
+            "overrides": overrides,
             "checks": checks,
             "hashes": {"ledger.sqlite": _sha256(ledger_path),
                        **{rel: h for rel in HASHED if (h := _sha256(workspace / rel))}}}
@@ -248,6 +257,10 @@ def _decision_lines(data: Mapping[str, Any], zh: bool) -> list[str]:
             lines.append(f"- {d['ts'][:16]} {d['what']}: {d['answer'] or '-'} ({by})")
         else:
             lines.append(f"- {d['ts'][:16]} {d['what']}: {d.get('detail', '')}")
+    if data.get("agent_charter_changes"):
+        lines.append("## " + ("主 Agent 对立项书的修改（只收紧约束）" if zh else
+                              "Charter changes by the main agent (tightening only)"))
+        lines += [f"- {d['ts'][:16]} {d['detail']}" for d in data["agent_charter_changes"]]
     if data["overrides"]:
         lines.append(f"## {'未采纳的 AI 审查意见' if zh else 'AI reviews not adopted'}")
         lines += [f"- {o['point']} ({o['review']}): {o['reason']}" for o in data["overrides"]]

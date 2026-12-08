@@ -175,12 +175,12 @@ def test_timeout_can_suspend_and_resume(tmp_path: Path) -> None:
 
 
 def test_failed_order_preempts_queue(tmp_path: Path) -> None:
-    model = FakeModel([decision([order("engineer"), order("analyst")]), decision(finish=True)])
+    model = FakeModel([decision([order("engineer"), order("writer")]), decision(finish=True)])
     lab, _ = make_lab(tmp_path, model, [WorkResult("failed", "oom", session_id="s")])
     lab.step()
     lab.step()  # engineer fails
-    assert lab.step() == "finished"  # main agent woken before the analyst runs
-    assert lab.ledger.orders()["o7-2-analyst"].status == "pending"
+    assert lab.step() == "finished"  # main agent woken before the writer runs
+    assert lab.ledger.orders()["o7-2-writer"].status == "pending"
     assert "oom" in model.prompts[-1]
 
 
@@ -308,28 +308,34 @@ def test_stop_cancels_running_order_and_suspends(tmp_path: Path) -> None:
 
 
 def test_pause_after_current_order(tmp_path: Path) -> None:
-    model = FakeModel([decision([order(), order("analyst")])])
+    model = FakeModel([decision([order(), order("writer")])])
     lab, _ = make_lab(tmp_path, model, [WorkResult("done", "a", session_id="s")] * 2)
     lab.step()
     lab.step()  # first order runs
     lab.pause()
     assert lab.step() == "suspended"
-    assert lab.ledger.orders()["o7-2-analyst"].status == "pending"
+    assert lab.ledger.orders()["o7-2-writer"].status == "pending"
 
 
 def test_charter_change_applied_once_with_validation(tmp_path: Path) -> None:
     changes = [{"field": "budget_usd", "value": "35"},
                {"field": "approval_points", "value": "topic, paper_final"},
                {"field": "on_timeout", "value": "explode"}]
-    lab, sent = make_lab(tmp_path, FakeModel([decision(changes=changes, message="ok")]))
+    lab, sent = make_lab(tmp_path, FakeModel([decision(changes=changes, message="ok"),
+                                              decision()]))
     lab.step()
     lab.step()
-    charter = lab.charter()
-    assert charter is not None and charter.budget_usd == 35
-    assert charter.approval_points == ("topic", "paper_final") and charter.on_timeout == "default"
+    charter = lab.charter()  # adding an approval point tightens: applied at once
+    assert charter is not None and charter.approval_points == ("topic", "paper_final")
+    assert charter.budget_usd == 30 and charter.on_timeout == "default"
     events = lab._events("project.charter_changed")
     assert len(events) == 1 and events[0].payload["rejected"] == [
         {"field": "on_timeout", "value": "explode"}]
+    assert events[0].payload["by"] == "main_agent"
+    lab.reply(next(q for q in lab.questions() if q.endswith("-charter")), "同意修改")  # raising the budget waits for the user's yes
+    lab.step()
+    assert lab.charter().budget_usd == 35  # type: ignore[union-attr]
+    assert lab._events("project.charter_changed")[-1].payload["by"] == "user"
     assert sent.count("Message from the main agent: Tiny world model") == 1
 
 
@@ -873,9 +879,11 @@ def test_venue_facts_reach_the_intake_and_the_main_agent(tmp_path: Path) -> None
     assert "VENUE BRIEF: IJCAI 2027" in model.prompts[0]  # intake questions
     assert "VENUE BRIEF: IJCAI 2027" in model.prompts[1]  # charter draft
     assert looked_up == ["workshop"]
-    lab.step()  # decision 1 changes the target venue
+    lab.step()  # decision 1 proposes a new target venue; the user agrees
     prompt = model.prompts[-1]
     assert "## Target venue" in prompt and "IJCAI: CCF B" in prompt and "stale data" in prompt
+    assert looked_up == ["workshop"]  # not changed before the user agrees
+    lab.reply(next(q for q in lab.questions() if q.endswith("-charter")), "同意修改")
     lab.step()
     assert looked_up == ["workshop", "boom"]  # looked up again after the change
     last = lab._events("venue.facts")[-1].payload

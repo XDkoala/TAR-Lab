@@ -86,7 +86,7 @@ LabStatus = Literal["intake", "working", "busy", "waiting", "error", "finished",
 WAKE = frozenset({"project.charter", "project.resumed", "order.finished", "order.cancelled",
                   "user.reply", "user.message", "order.over_budget", "lab.idle",
                   "lab.deadline", "lab.question_held", "lab.budget", "lab.order_rejected",
-                  "lab.human_review_answer"})
+                  "lab.human_review_answer", "lab.charter_proposal_answer"})
 # While orders run, only these (and urgent user messages) wake the main agent at once.
 BUSY_WAKE = frozenset({"order.finished", "order.cancelled", "lab.question_held"})
 BUSY_POLL_SECONDS = 5.0
@@ -105,6 +105,10 @@ DEEP_SEARCH = "launch_deep_search"
 BUDGET_WARN_FRACTION = 0.8
 BUDGET_NO = "不追加，用现有结果收尾"
 BUDGET_NO_EN = "No more budget; wrap up with what we have"
+CHARTER_YES = "同意修改"
+CHARTER_NO = "不同意，保持原样"
+CHARTER_YES_EN = "Agree to the change"
+CHARTER_NO_EN = "Disagree; keep the charter"
 MAX_PARALLEL_ORDERS = 3
 ENGINE_EXECUTOR = "ai-scientist"
 ENGINE_RUNS = "engine_runs"
@@ -517,7 +521,8 @@ class Lab:
         self._check_deadline(charter)
         self._literature_alerts(charter)
         self._executor_alerts(charter)
-        self._budget_replies(charter)
+        self._budget_replies(self.charter() or charter)
+        self._charter_replies(self.charter() or charter)
         self._rerun_replies(charter)
         self._human_review_replies()
         self._human_reviews(charter)
@@ -785,11 +790,58 @@ class Lab:
                 updated, _ = _change_charter(charter, [{"field": "budget_usd",
                                                         "value": f"{amount:g}"}])
                 self.ledger.append("project.charter_changed", None, {
-                    "qid": qid, "charter": updated.to_dict(),
+                    "qid": qid, "charter": updated.to_dict(), "by": "user",
                     "changes": [{"field": "budget_usd", "value": f"{amount:g}"}], "rejected": []})
                 self._notify(f"Charter changed: {charter.title}",
                              f"budget_usd: {charter.budget_usd:g} -> {amount:g}")
                 charter = updated
+
+    def _propose_charter(self, seq: int, charter: Charter,
+                         changes: Sequence[Mapping[str, str]]) -> None:
+        """Changes that loosen the charter or change its goal wait for the user's yes: the
+        platform asks, so the main agent cannot settle them on its own."""
+        lang = charter.chat_language
+        qid = f"q{seq}-charter"
+        lines = "\n".join(f"- {c['field']}: {_shown(getattr(charter, c['field'], ''))} -> "
+                          f"{c['value']}" for c in changes)
+        payload = {"qid": qid, "kind": "approval", "purpose": "charter",
+                   "text": pick(lang,
+                                f"主 Agent 提议修改立项书：\n{lines}\n这些改动会放宽约束或改变"
+                                "目标，只有你同意才生效。",
+                                f"The main agent proposes to change the charter:\n{lines}\n"
+                                "These changes loosen its limits or change its goal; they take "
+                                "effect only if you agree."),
+                   "options": [pick(lang, CHARTER_YES, CHARTER_YES_EN),
+                               pick(lang, CHARTER_NO, CHARTER_NO_EN)],
+                   "default": pick(lang, CHARTER_NO, CHARTER_NO_EN)}
+        self.ledger.append("lab.charter_proposal", None,
+                           {"decision_seq": seq, "qid": qid, "changes": list(changes)})
+        self.ledger.append("user.question", None, payload)
+        self._notify(f"Approval needed: {charter.title}", question_text(qid, payload))
+
+    def _charter_replies(self, charter: Charter) -> None:
+        """Apply a proposed charter change once the user (not a timeout default) agreed."""
+        done = {e.payload["qid"] for e in self._events("lab.charter_proposal_answer")}
+        proposals = {e.payload["qid"]: e for e in self._events("lab.charter_proposal")}
+        for e in self._events("user.reply"):
+            qid = e.payload["qid"]
+            if qid not in proposals or qid in done:
+                continue
+            agreed = not e.payload.get("auto") and e.payload["answer"].strip().lower() in (
+                CHARTER_YES, CHARTER_YES_EN.lower(), "同意", "yes", "agree")
+            self.ledger.append("lab.charter_proposal_answer", None,
+                               {"qid": qid, "agreed": agreed})
+            if not agreed:
+                continue
+            changes = proposals[qid].payload["changes"]
+            updated, rejected = _change_charter(charter, changes)
+            self.ledger.append("project.charter_changed", None, {
+                "qid": qid, "charter": updated.to_dict(), "by": "user",
+                "changes": changes, "rejected": rejected})
+            self._notify(f"Charter changed: {charter.title}", "\n".join(
+                f"{c['field']}: {_shown(getattr(charter, c['field'], ''))} -> {c['value']}"
+                for c in changes))
+            charter = updated
 
     def _executor_alerts(self, charter: Charter) -> None:
         """Tell the user once per executor outage."""
@@ -1010,7 +1062,8 @@ class Lab:
     def _apply(self, ev: Event, charter: Charter) -> None:
         decision = Decision.from_dict(ev.payload["decision"])
         applied = {e.payload.get("decision_seq") for e in self._events(
-            "pi.message", "project.charter_changed", "lab.cancel_applied", "memory.drafted")}
+            "pi.message", "project.charter_changed", "lab.cancel_applied", "memory.drafted",
+            "lab.charter_proposal")}
         if ev.seq not in applied:
             self._apply_once(ev.seq, decision, charter)
             charter = self.charter() or charter
@@ -1549,13 +1602,19 @@ class Lab:
         if decision.memories:
             self._record_drafts(list(decision.memories), seq)
         if decision.charter_changes:
-            updated, rejected = _change_charter(charter, decision.charter_changes)
-            self.ledger.append("project.charter_changed", None, {
-                "decision_seq": seq, "charter": updated.to_dict(),
-                "changes": list(decision.charter_changes), "rejected": rejected})
-            self._notify(f"Charter changed: {charter.title}", "\n".join(
-                f"{c['field']}: {getattr(charter, c['field'])} -> {c['value']}"
-                for c in decision.charter_changes))
+            direct, confirm, rejected = _classify_changes(charter, decision.charter_changes)
+            if direct or rejected:
+                updated, _ = _change_charter(charter, direct)
+                self.ledger.append("project.charter_changed", None, {
+                    "decision_seq": seq, "charter": updated.to_dict(), "by": "main_agent",
+                    "changes": direct, "rejected": rejected})
+                if direct:
+                    self._notify(f"Charter changed: {charter.title}", "\n".join(
+                        f"{c['field']}: {_shown(getattr(charter, c['field']))} -> {c['value']}"
+                        for c in direct))
+                charter = updated
+            if confirm:
+                self._propose_charter(seq, charter, confirm)
 
     def context(self, charter: Charter) -> str:
         elapsed = self._elapsed_hours()
@@ -1677,39 +1736,93 @@ class Lab:
 _FLOAT_FIELDS = {"budget_usd", "deadline_hours", "approval_timeout_hours"}
 
 
-def _change_charter(charter: Charter, changes: Sequence[Mapping[str, str]]
-                    ) -> tuple[Charter, list[dict[str, str]]]:
-    data = charter.to_dict()
-    rejected = []
+_INT_FIELDS = {"max_deep_searches"}
+# Changes the main agent may make on its own: they only tighten the charter.
+_NOTE_FIELDS = {"title", "risk_notes", "autonomy_reason"}
+_LOWER_IS_TIGHTER = {"budget_usd", "deadline_hours", "max_deep_searches"}
+
+
+def _parse_change(name: str, value: str) -> Any:
+    if name in _FLOAT_FIELDS or name == "digest_hours":
+        return float(value)
+    if name in _INT_FIELDS:
+        return int(value)
+    if name == "approval_points":
+        points = [p.strip() for p in value.split(",") if p.strip()]
+        if not set(points) <= set(APPROVAL_POINTS):
+            raise ValueError(value)
+        return points
+    if name == "on_timeout" and value not in ("default", "suspend"):
+        raise ValueError(value)
+    if name == "autonomy" and value not in AUTONOMY_LEVELS:
+        raise ValueError(value)
+    if name == "entry" and value not in ENTRIES:
+        raise ValueError(value)
+    if name not in Charter.__dataclass_fields__:
+        raise ValueError(name)
+    return value
+
+
+def _points_hold(points: Sequence[str], level: str) -> bool:
+    return set(with_required_points(tuple(points), cast(Any, level))) == set(points)
+
+
+def _tightens(charter: Charter, name: str, value: Any) -> bool:
+    current = getattr(charter, name)
+    if name in _NOTE_FIELDS or value == current:
+        return True
+    if name in _LOWER_IS_TIGHTER:
+        return bool(value <= current)
+    if name == "approval_timeout_hours":
+        return bool(value >= current)
+    if name == "on_timeout":
+        return bool(value == "suspend")
+    if name == "autonomy":
+        return AUTONOMY_LEVELS.index(value) >= AUTONOMY_LEVELS.index(charter.autonomy)
+    if name == "approval_points":
+        return set(value) >= set(current)
+    return False
+
+
+def _classify_changes(charter: Charter, changes: Sequence[Mapping[str, str]]
+                      ) -> tuple[list[dict[str, str]], list[dict[str, str]],
+                                 list[dict[str, str]]]:
+    """Split proposed charter changes into those that only tighten it (applied at once),
+    those that loosen it or change its goal (they need the user's yes) and invalid ones.
+    Validation does not depend on the order of the changes: approval points are checked
+    against the autonomy level the whole set ends with."""
+    parsed: dict[str, tuple[dict[str, str], Any]] = {}
+    rejected: list[dict[str, str]] = []
     for change in changes:
         name, value = change["field"], change["value"].strip()
         try:
-            if name in _FLOAT_FIELDS:
-                data[name] = float(value)
-            elif name == "max_deep_searches":
-                data[name] = int(value)
-            elif name == "approval_points":
-                points = [p.strip() for p in value.split(",") if p.strip()]
-                if not set(points) <= set(APPROVAL_POINTS):
-                    raise ValueError(value)
-                if set(with_required_points(tuple(points), data["autonomy"])) != set(points):
-                    raise ValueError(f"{data['autonomy']} requires its approval points")
-                data[name] = points
-            elif name == "on_timeout" and value not in ("default", "suspend"):
-                raise ValueError(value)
-            elif name == "autonomy":
-                if value not in AUTONOMY_LEVELS:
-                    raise ValueError(value)
-                data[name] = value
-            elif name == "digest_hours":
-                data[name] = float(value)
-            elif name in data:
-                data[name] = value
-            else:
-                raise ValueError(name)
+            parsed[name] = ({"field": name, "value": value}, _parse_change(name, value))
         except ValueError:
             rejected.append({"field": name, "value": value})
+    level = parsed["autonomy"][1] if "autonomy" in parsed else charter.autonomy
+    if "approval_points" in parsed and not _points_hold(parsed["approval_points"][1], level):
+        rejected.append(parsed.pop("approval_points")[0])
+    direct = {n for n, (_, v) in parsed.items() if _tightens(charter, n, v)}
+    # Points that only hold under a level the user has still to confirm wait with it.
+    if "autonomy" in parsed and "autonomy" not in direct and "approval_points" in direct \
+            and not _points_hold(parsed["approval_points"][1], charter.autonomy):
+        direct.discard("approval_points")
+    return ([c for n, (c, _) in parsed.items() if n in direct],
+            [c for n, (c, _) in parsed.items() if n not in direct], rejected)
+
+
+def _change_charter(charter: Charter, changes: Sequence[Mapping[str, str]]
+                    ) -> tuple[Charter, list[dict[str, str]]]:
+    """Apply every valid change (whoever settled them); returns the invalid ones."""
+    direct, confirm, rejected = _classify_changes(charter, changes)
+    data = charter.to_dict()
+    for c in direct + confirm:
+        data[c["field"]] = _parse_change(c["field"], c["value"])
     return Charter.from_dict(data), rejected
+
+
+def _shown(value: Any) -> str:
+    return ", ".join(value) if isinstance(value, tuple | list) else str(value)
 
 
 def _exclusive(order: WorkOrder) -> bool:

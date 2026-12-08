@@ -30,23 +30,38 @@ SURVEY_ONLY_STAGES = frozenset({"experiment", "analysis", "paper"})
 DESIGN_CHECK = "design_check"
 
 
+# How far along the work a stage is; an order counts as the furthest stage any sign puts it in.
+_RANK = {"survey": 0, "review": 0, "topic": 1, "design": 2, "experiment": 3, "analysis": 4,
+         "paper": 5}
+# The earliest stage each role's work can belong to (the designer writes the topic candidates,
+# so it starts at "topic"; an engineer's only pre-experiment work is the topic's design check).
+ROLE_FLOOR: dict[str, Stage] = {"researcher": "survey", "reviewer": "survey", "writer": "survey",
+                                "designer": "topic", "analyst": "analysis",
+                                "engineer": "experiment"}
+
+
 def stage_of(order: Mapping[str, object]) -> Stage:
-    """The stage an order belongs to: what it declares, unless what it does says otherwise
-    (engine runs, final evaluations and experiment results are experiments; a writer
-    producing the paper is the paper stage). The topic's design check is not an experiment."""
-    kind = order.get("kind")
-    if kind in ("engine", "final_eval"):
-        return "experiment"
+    """The stage an order belongs to: the furthest of its role's floor, what its kind and
+    deliverables show (engine runs and final evaluations are experiments; a writer producing
+    the paper is the paper stage) and what it declares. A declared stage can only move an
+    order later, never earlier; only a reviewer can declare "review". An engineer whose
+    deliverables are all the topic's design check (or reports) is at the topic stage."""
+    role = str(order.get("role", ""))
     raw = order.get("deliverables")
     deliverables = [str(d) for d in raw] if isinstance(raw, list | tuple) else []
-    role = order.get("role")
-    if role == "writer" and any(d.startswith("paper/") for d in deliverables):
-        return "paper"
-    if role == "engineer" and any(d.startswith("results/") and DESIGN_CHECK not in d
-                                  for d in deliverables):
-        return "experiment"
+    signs: list[Stage] = [ROLE_FLOOR.get(role, "survey")]
+    if role == "engineer" and deliverables and all(
+            DESIGN_CHECK in d or d.startswith("reports/") for d in deliverables):
+        signs = ["topic"]
+    if order.get("kind") in ("engine", "final_eval"):
+        signs.append("experiment")
+    if role == "writer" and any(d.startswith("paper/") or d.endswith((".tex", ".bib"))
+                                for d in deliverables):
+        signs.append("paper")
     declared = str(order.get("stage", ""))
-    return declared if declared in STAGES else "survey"
+    if declared in STAGES and (declared != "review" or role == "reviewer"):
+        signs.insert(0, declared)  # first among equals: a reviewer's "review"
+    return max(signs, key=lambda s: _RANK[s])
 
 
 def blocking_points(stage: str, charter: Charter) -> list[ApprovalPoint]:

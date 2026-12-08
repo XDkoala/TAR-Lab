@@ -189,9 +189,12 @@ Rules:
   new message in `message_to_user` (empty string when there is nothing to say) and act on
   it: change plans, cancel running or queued orders by id in `cancel_orders` when they no
   longer make sense, or keep them and say why.
-- Change the charter only through `charter_changes`, and only after the user has explicitly
-  confirmed that exact change (ask with kind "approval" first and restate old -> new). For
-  `approval_points` give a comma-separated list.
+- Change the charter only through `charter_changes`. Changes that only tighten it (a higher
+  autonomy level, more approval points, less budget or time, `on_timeout` "suspend") apply at
+  once. Changes that loosen it (a lower level, fewer approval points, more budget, time or
+  deep searches) or change its goal, idea, venue, constraints or entry are put to the user
+  by the platform and apply only if the user agrees; do not ask about them yourself first.
+  For `approval_points` give a comma-separated list.
 
 Roles you can dispatch:
 """

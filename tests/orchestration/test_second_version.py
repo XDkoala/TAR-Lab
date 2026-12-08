@@ -134,6 +134,97 @@ def test_level_cannot_drop_its_points_through_a_charter_change(tmp_path: Path) -
     assert "claims" in lab.charter().approval_points  # type: ignore[union-attr]
 
 
+def _disclosed(lab: Lab) -> dict[str, Any]:
+    return disclosure.collect(lab.ledger.events(), lab.ledger.orders(), lambda n: {},
+                              lab.kernel.project.workspace, lab.ledger.path)
+
+
+def _proposal(lab: Lab) -> str:
+    return next(q for q in lab.questions() if q.endswith("-charter"))
+
+
+LOOSEN = [{"field": "autonomy", "value": "autonomous"}, {"field": "approval_points", "value": ""}]
+
+
+def test_main_agent_cannot_loosen_the_charter_without_the_user(tmp_path: Path) -> None:
+    model = FakeModel([decision(changes=LOOSEN), decision(), decision()],
+                      charter={**CHARTER, "autonomy": "human"})
+    lab, _ = make_lab(tmp_path, model)
+    lab.step()
+    charter = lab.charter()
+    assert charter is not None and charter.autonomy == "human" and "claims" in charter.approval_points
+    assert not lab._events("project.charter_changed")
+    q = lab.questions()[_proposal(lab)].payload
+    assert "autonomy: human -> autonomous" in q["text"] and q["default"].startswith("不同意")
+    assert not [d for d in _disclosed(lab)["human_decisions"] if d["what"] == "charter changed"]
+    lab.reply(_proposal(lab), "同意修改")
+    lab.step()
+    charter = lab.charter()
+    assert charter is not None and charter.autonomy == "autonomous" and charter.approval_points == ()
+    [changed] = lab._events("project.charter_changed")
+    assert changed.payload["by"] == "user"
+    assert [d for d in _disclosed(lab)["human_decisions"] if d["what"] == "charter changed"]
+
+
+@pytest.mark.parametrize("how", ["refuse", "timeout"])
+def test_refused_or_unanswered_loosening_never_applies(tmp_path: Path, how: str) -> None:
+    clock = Clock()
+    model = FakeModel([decision(changes=[{"field": "budget_usd", "value": "500"}])]
+                      + [decision()] * 4)
+    lab, _ = make_lab(tmp_path, model, clock=clock)
+    lab.step()
+    if how == "refuse":
+        lab.reply(_proposal(lab), "不同意，保持原样")
+    else:
+        clock.offset = timedelta(hours=80)
+    steps(lab, 2)
+    assert lab.charter().budget_usd == 30  # type: ignore[union-attr]
+    [answer] = lab._events("lab.charter_proposal_answer")
+    assert answer.payload["agreed"] is False
+
+
+def test_tightening_applies_at_once_and_is_disclosed_as_the_agents(tmp_path: Path) -> None:
+    model = FakeModel([decision(changes=[{"field": "budget_usd", "value": "10"},
+                                         {"field": "autonomy", "value": "human"}]), decision()])
+    lab, _ = make_lab(tmp_path, model)
+    lab.step()
+    charter = lab.charter()
+    assert charter is not None and charter.budget_usd == 10 and charter.autonomy == "human"
+    assert not any(q.endswith("-charter") for q in lab.questions())
+    data = _disclosed(lab)
+    assert not [d for d in data["human_decisions"] if d["what"] == "charter changed"]
+    assert len(data["agent_charter_changes"]) == 1
+    assert "主 Agent 对立项书的修改" in disclosure.render(data, charter, "generic", "zh")
+
+
+def test_charter_change_validation_does_not_depend_on_order() -> None:
+    from tar_lab.orchestration.lab import _classify_changes
+    human = Charter.from_dict({**CHARTER, "idea": "x", "autonomy": "human"})
+    for changes in (LOOSEN, LOOSEN[::-1]):
+        direct, confirm, rejected = _classify_changes(human, changes)
+        assert not direct and not rejected and {c["field"] for c in confirm} == {
+            "autonomy", "approval_points"}
+    _, _, rejected = _classify_changes(human, [{"field": "approval_points", "value": ""}])
+    assert rejected == [{"field": "approval_points", "value": ""}]
+
+
+def test_stage_follows_the_role_and_a_declaration_only_moves_it_later() -> None:
+    assert autonomy.stage_of({"role": "designer"}) == "topic"
+    assert autonomy.stage_of({"role": "designer", "stage": "survey"}) == "topic"
+    assert autonomy.stage_of({"role": "designer", "stage": "design"}) == "design"
+    assert autonomy.stage_of({"role": "analyst"}) == "analysis"
+    assert autonomy.stage_of({"role": "engineer", "stage": "survey",
+                              "deliverables": ["code/train.py"]}) == "experiment"
+    assert autonomy.stage_of({"role": "engineer", "deliverables": [
+        "results/design_check/arms.json", "reports/design_check.md"]}) == "topic"
+    assert autonomy.stage_of({"role": "engineer", "stage": "review",
+                              "deliverables": ["code/a.py"]}) == "experiment"
+    assert autonomy.stage_of({"role": "writer", "stage": "review"}) == "survey"
+    assert autonomy.stage_of({"role": "writer", "deliverables": ["draft/main.tex"]}) == "paper"
+    assert autonomy.stage_of({"role": "reviewer", "stage": "review"}) == "review"
+    assert autonomy.stage_of({"role": "reviewer", "stage": "paper"}) == "paper"
+
+
 def test_approval_without_material_is_held_then_sent_with_it(tmp_path: Path) -> None:
     bare = ask("experiment_plan", objections="", recommendation="")
     model = FakeModel([decision(ask=[bare]), decision(ask=[ask("experiment_plan")]), decision()])
