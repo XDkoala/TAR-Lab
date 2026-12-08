@@ -213,3 +213,10 @@ Undermind 不可用时，Agent 用 `literature` 工具查 OpenAlex、Semantic Sc
 ## 引擎与上游
 
 `engines/ai-scientist-v3/` 只保留了上游的想法搜索循环（investigation），任务起草、消融、上游自带的最终评估、事后分析、写论文、外部评审、网页查看器、容器支持和并行 worker 都已删除，所以不再从上游合并更新。删了什么、为什么删，见 [patches/ai-scientist-v3/README.md](patches/ai-scientist-v3/README.md)。需要和上游完整流程对比时，用 `engines/ai-scientist-v3-original/`（工单执行者 `ai-scientist-original`，同样原生运行）。
+
+## 版本
+
+- **0.2.0**：第二版（需求文档 §16）。
+  - 新功能：可调自主度（`autonomous` / `checkpoints` / `human`，新增 `claims` 审批点，审批点由程序强制）；AI 审查用户自己的决定；跨项目科研记忆；从账本导出 AI 使用声明；决策简报；新入口（论文、审稿意见、查新、搁置课题）；可信功能评测集（`tarlab eval trust`）。
+  - 修复：FIX-011（wheel 缺会场模板）、FIX-012（主 Agent 放宽立项书、标错阶段绕过闸门）、FIX-013（“自己作答”判断、审查采纳超时、记忆容错、声明指纹、复现入口）、FIX-014（设计核查豁免过宽、采纳回复只认原文），详见 [缺陷记录](docs/system_defects_and_remediation_log.md)。
+- **0.1.0**：第一版。
