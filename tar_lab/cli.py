@@ -498,6 +498,16 @@ def build_parser() -> argparse.ArgumentParser:
                            help="the command, copied from eval/final/protocol.md")
     rep_rerun.add_argument("--rtol", type=float, default=1e-6)
     rep_rerun.add_argument("--timeout", type=float, help="seconds")
+    reb = groups.add_parser("rebuttal", help="the reply to reviews, point by point"
+                            ).add_subparsers(dest="command", required=True)
+    reb_check = reb.add_parser("check", help="check reports/review_response.md against "
+                                             "reports/review_points.json and the files it names")
+    reb_check.add_argument("workspace", type=Path, nargs="?", default=Path("."),
+                           help="a project's workspace, or the project (default: here)")
+    reb_check.add_argument("--submitted", type=Path,
+                           help="the submitted paper's LaTeX directory (default: found under "
+                                "inputs/)")
+    reb_check.add_argument("--json", action="store_true")
     lin = groups.add_parser("lineage", help="which projects continue which: the projects in "
                                             "the given directories and their ancestors")
     lin.add_argument("paths", type=Path, nargs="+",
@@ -550,6 +560,18 @@ def build_parser() -> argparse.ArgumentParser:
     mem_onboard.add_argument("--lang", default="Chinese")
     mem_onboard.add_argument("--limit", type=int, default=30, help="entries to draw on")
     mem_onboard.add_argument("--out", type=Path, help="write the briefing to this file")
+    mem_handoff = mem.add_parser("handoff", help="before leaving the group: what your projects "
+                                                 "learned that the group's memory lacks, and "
+                                                 "the group entries whose evidence you hold")
+    mem_handoff.add_argument("paths", type=Path, nargs="*",
+                             help="your projects, or directories that hold them")
+    mem_handoff.add_argument("--draft", action="store_true",
+                             help="let the main agent draft entries for projects with open "
+                                  "items (the drafts wait for you)")
+    mem_handoff.add_argument("--archive", action="store_true",
+                             help="copy the evidence of your group entries into the group's "
+                                  "directory")
+    mem_handoff.add_argument("--json", action="store_true")
     mem.add_parser("show", help="one entry with its sources").add_argument("id")
     mem_retire = mem.add_parser("retire", help="mark an entry overturned by later results")
     mem_retire.add_argument("id")
@@ -1063,6 +1085,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("The final numbers are reproduced." if redone["match"] and not redone["returncode"]
               else "NOT reproduced.")
         return 0 if redone["match"] and not redone["returncode"] else 1
+    if args.group == "rebuttal":
+        from dataclasses import asdict as _asdict
+
+        from .tools import rebuttal
+
+        ws = args.workspace / "workspace" if (args.workspace / "ledger.sqlite").is_file() \
+            else args.workspace
+        found = rebuttal.check(ws, args.submitted)
+        if args.json:
+            _print_json([_asdict(c) for c in found])
+        else:
+            for c in found:
+                print(f"{c.status:4}  {c.name:9} {c.summary}")
+                for d in c.details[:20]:
+                    print(f"        {d}")
+        return 1 if any(c.status == "FAIL" for c in found) else 0
     if args.group == "lineage":
         from .orchestration import lineage
 
@@ -1190,6 +1228,8 @@ def _memory_command(args: argparse.Namespace) -> int:
             if out["error"]:
                 print(f"warning: the model failed, entries listed as they are ({out['error']})",
                       file=sys.stderr)
+        elif args.command == "handoff":
+            _handoff(args, memory)
         elif args.command == "export":
             text = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in memory.export())
             if args.file:
@@ -1280,6 +1320,54 @@ def _memory_command(args: argparse.Namespace) -> int:
             print(problem if problem.startswith("warning: ")
                   else f"warning: {memory.root}/{problem}", file=sys.stderr)
     return 0
+
+
+def _handoff(args: argparse.Namespace, memory: Any) -> None:
+    from .orchestration import handoff
+
+    report = projects.handoff(args.paths, memory, draft=args.draft)
+    if args.archive:
+        report["archived"] = handoff.archive(memory)
+        report["held"] = handoff.check([], memory)["held"]
+    if args.json:
+        _print_json(report)
+        return
+    print(f"Handoff for {report['user'] or '(no user name)'}"
+          + (f"; group memory {report['group']}" if report["group"] else
+             "; no group memory configured (TARLAB_GROUP_MEMORY_DIR)") + ".")
+    for p in report["projects"]:
+        label = f"{p['title'] or '(no title)'} [{p['status']}] {p['root']}"
+        if not handoff.open_items(p):
+            print(f"\n- {label}: nothing open ({p['entries']} entries).")
+            continue
+        print(f"\n- {label}: {p['entries']} entries")
+        if p["never_drafted"]:
+            print("  never drafted from: `tarlab memory draft <project>` (or --draft)")
+        for d in p["pending_drafts"]:
+            print(f"  draft waiting: [{d['draft_id']}] {d['kind']}: {d['title']}")
+        for o in p["failed_unrecorded"]:
+            print(f"  {o['status']} order no entry records: {o['order']} ({o['role']}) "
+                  f"{o['summary'] or o['goal']}")
+        for d in p["decisions_since_drafting"]:
+            print(f"  your decision since the last drafting: #{d['seq']} {d['kind']} {d['what']}")
+        for d in p.get("new_drafts", []):
+            print(f"  new draft: {d}")
+        if p.get("draft_error"):
+            print(f"  drafting failed: {p['draft_error']}")
+    if report["private"]:
+        print(f"\n{len(report['private'])} entries only you can see (they leave with you); "
+              "share the ones the group should keep with `tarlab memory share <id>`:")
+        for e in report["private"]:
+            print(f"  [{e['id']}] {e['kind']}{' (stale)' if e['status'] == 'stale' else ''}: "
+                  f"{e['title'][:100]}")
+    for i, notes in report.get("archived", {}).items():
+        for note in notes:
+            print(f"archived [{i}] {note}")
+    if report["held"]:
+        print(f"\n{len(report['held'])} group entries rest on files only you hold; "
+              "`tarlab memory handoff --archive` copies them into the group's directory:")
+        for e in report["held"]:
+            print(f"  [{e['id']}] {e['title'][:80]}: {', '.join(e['sources'])}")
 
 
 def _print_drafts(drafts: Sequence[Mapping[str, Any]]) -> None:

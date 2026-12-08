@@ -164,9 +164,8 @@ def ancestors(root: Path) -> list[dict[str, Any]]:
     return out
 
 
-def graph(paths: Sequence[Path]) -> list[dict[str, Any]]:
-    """The projects in ``paths`` (each a project, or a directory of projects) with their
-    parents, oldest first; parents outside ``paths`` are followed too."""
+def find(paths: Sequence[Path]) -> list[Path]:
+    """The projects in ``paths``: each a project, or a directory of projects."""
     roots: list[Path] = []
     for given in paths:
         path = Path(given).expanduser().resolve()
@@ -176,8 +175,14 @@ def graph(paths: Sequence[Path]) -> list[dict[str, Any]]:
             roots += [p for p in sorted(path.iterdir()) if Project(p).ledger_path.is_file()]
         else:
             raise ValueError(f"{given}: not a project or a directory of projects")
+    return list(dict.fromkeys(roots))
+
+
+def graph(paths: Sequence[Path]) -> list[dict[str, Any]]:
+    """The projects in ``paths`` (each a project, or a directory of projects) with their
+    parents, oldest first; parents outside ``paths`` are followed too."""
     nodes: dict[str, dict[str, Any]] = {}
-    for root in roots:
+    for root in find(paths):
         for info in (describe(root), *ancestors(root)):
             nodes.setdefault(info["root"], info)
     return sorted(nodes.values(), key=lambda n: (n["created"] or "9", n["root"]))

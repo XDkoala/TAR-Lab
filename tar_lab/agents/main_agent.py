@@ -42,6 +42,7 @@ ORDER_SCHEMA = _obj({
     "review": {"type": "string", "enum": ["none", *REVIEW_KINDS]},
     "stage": {"type": "string", "enum": list(STAGES)},
     "compute": {"type": "string", "enum": ["local", "remote"]},
+    "host": _STR,
 })
 # Approvals carry the decision material the user needs (requirements §6); plain questions
 # leave those fields empty.
@@ -191,7 +192,10 @@ Rules:
   the machine if it is off (the order waits for that), counts its hours as spend and stops
   it when idle, so batch the remote work into few orders and say in each how long the runs
   take. The order works on the machine through the `remote` tools and must pull its results
-  back before finishing.
+  back before finishing. Leave `host` empty unless the run needs a particular listed
+  machine (its GPU memory, say); only one runs at a time. Long runs should save
+  checkpoints (the `remote` tools say where), so a run stopped at the machine's time cap
+  can be resumed.
 - Sealed final evaluation: the plan fixes, before development starts, a held-out split or
   seeds and a protocol that development never touches. When the candidate methods are
   frozen, an engineer writes `eval/final/protocol.md`, the script and `eval/final/frozen.txt`
@@ -411,9 +415,19 @@ ENTRY_NOTES: dict[str, str] = {
         "project that improves on it, unless the charter's goal is the reproduction alone."),
     "review": (
         "This project answers reviews of an existing paper (`inputs/`: the reviews and the "
-        "paper). The topic is given. Deliver `reports/review_response.md` (every point, "
-        "with what was done or why not), the supplementary experiments the reviews call "
-        "for, and the revised paper in `paper/`. When the submitted version's LaTeX "
+        "paper; a parent project under `inputs/parents/` when it continues the project "
+        "that wrote the paper). The topic is given. First have one order list the "
+        "reviewers' points in `reports/review_points.json` (`[{\"id\": \"R1.2\", "
+        "\"reviewer\": \"R1\", \"quote\": ..., \"asks\": experiment|analysis|"
+        "clarification|writing|claim|other}]`). Then deliver the supplementary experiments "
+        "the points call for (new result files, not inherited ones), the revised paper in "
+        "`paper/`, and `reports/review_response.md`: one `## <id>` section per point with "
+        "the lines `Status: addressed|partly|declined|clarified`, `Changes: <paper files>`, "
+        "`Evidence: <result files>`, then the answer (why, for declined or partial). The "
+        "platform checks the reply before the project may finish (`tarlab rebuttal check`): "
+        "every point answered, experiment and analysis points backed by result files, named "
+        "files present, changed paper files differing from the submitted version, and the "
+        "answer's numbers found in its evidence. When the submitted version's LaTeX "
         "sources are at hand (in `inputs/`, or a parent project's `paper/` under "
         "`inputs/parents/`), also have the writer build the marked-up comparison with "
         "`tarlab tex diff <submitted paper dir> paper` (`paper/diff.pdf`), which reviewers "

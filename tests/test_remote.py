@@ -81,7 +81,7 @@ def test_transport_runs_jobs_moves_files_and_refuses_what_escapes(tmp_path: Path
     assert done.ok and done.stdout == "ok\n"
     job = t.start_job("sleep 0.5; echo trained; exit 3")
     deadline = time.time() + 10
-    while t.job(job)["state"] == "running" and time.time() < deadline:
+    while t.job(job)["state"] in ("running", "queued") and time.time() < deadline:
         time.sleep(0.2)
     state = t.job(job)
     assert state["state"] == "finished" and state["exit_code"] == 3
@@ -196,7 +196,7 @@ def _sealed(ws: Path, ledger: Ledger) -> None:
 
 def _wait(server: RemoteServer, job: str) -> None:
     deadline = time.time() + 15
-    while _result(server.call("remote_job", {"job_id": job}))["state"] == "running":
+    while _result(server.call("remote_job", {"job_id": job}))["state"] in ("running", "queued"):
         assert time.time() < deadline
         time.sleep(0.2)
 
@@ -512,3 +512,151 @@ def test_with_several_machines_the_first_that_fits_the_budget_is_used(tmp_path: 
     lab.step()
     [r] = lab._events("lab.order_rejected")
     assert "starting small" in r.payload["reason"] and "other 1 configured" in r.payload["reason"]
+
+
+# ---- queueing, resuming, Slurm, choosing the machine --------------------------------------
+
+def _settled(t: Transport, job: str) -> dict[str, Any]:
+    assert _until(lambda: t.job(job, 0)["state"] not in ("running", "queued"))
+    return t.job(job)
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock (util-linux)")
+def test_exclusive_jobs_wait_their_turn_and_light_ones_do_not(tmp_path: Path) -> None:
+    t = local(host(tmp_path))
+    first = t.start_job("sleep 2; date +%s.%N > a.txt")
+    assert _until(lambda: t.job(first, 0)["state"] == "running")
+    second = t.start_job("date +%s.%N > b.txt")
+    light = t.start_job("echo light > c.txt", exclusive=False)
+    assert _until(lambda: t.job(light, 0)["state"] == "finished")
+    assert t.job(second, 0)["state"] == "queued"
+    assert {j["job"] for j in t.unfinished()} == {first, second}
+    assert _settled(t, second)["exit_code"] == 0
+    remote = tmp_path / "remote"
+    assert float((remote / "b.txt").read_text()) >= float((remote / "a.txt").read_text())
+
+
+def test_a_stopped_job_resumes_from_its_checkpoint(tmp_path: Path) -> None:
+    t = local(host(tmp_path))
+    job = t.start_job('if [ "$TARLAB_RESUME" = 0 ]; then echo 7 > "$TARLAB_CHECKPOINT_DIR/step";'
+                      ' exit 1; fi; cat "$TARLAB_CHECKPOINT_DIR/step" > out.txt; '
+                      'echo "$TARLAB_JOB_ID" >> out.txt')
+    assert _settled(t, job)["exit_code"] == 1
+    assert t.resume(job) == 1
+    state = _settled(t, job)
+    assert state["exit_code"] == 0 and state["resumes"] == 1 and "resumed (1)" in state["log_tail"]
+    assert (tmp_path / "remote/out.txt").read_text() == f"7\n{job}\n"
+    with pytest.raises(RemoteError, match="finished successfully"):
+        t.resume(job)
+    running = t.start_job("sleep 5")
+    with pytest.raises(RemoteError, match="is (running|queued)"):
+        t.resume(running)
+    t.kill(running)
+    server, _ledger, _ = _server(tmp_path)
+    assert server.call("remote_job_resume", {"job_id": job}).is_error
+    (tmp_path / "f").mkdir()
+    final, _, _ = _server(tmp_path / "f", final=True)
+    assert "not allowed" in _result(final.call("remote_job_resume", {"job_id": job}))
+
+
+SBATCH = """#!/bin/bash
+out=""; for a in "$@"; do case "$a" in --output=*) out="${a#--output=}";; esac; done
+script="${@: -1}"; echo "$*" >> "$FAKE_SLURM/sbatch.log"
+setsid bash "$script" >> "$out" 2>&1 < /dev/null &
+echo $!
+"""
+SQUEUE = """#!/bin/bash
+while [ $# -gt 0 ]; do [ "$1" = -j ] && id=$2; shift; done
+kill -0 "$id" 2>/dev/null && echo RUNNING; true
+"""
+SCANCEL = """#!/bin/bash
+kill -TERM -- -"$1" 2>/dev/null; kill -TERM "$1" 2>/dev/null; true
+"""
+
+
+def _slurm(tmp_path: Path) -> tuple[Host, Any]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, text in (("sbatch", SBATCH), ("squeue", SQUEUE), ("scancel", SCANCEL)):
+        (bin_dir / name).write_text(text)
+        (bin_dir / name).chmod(0o755)
+    h = Host("hpc", "hpc", str(tmp_path / "remote"), start="always_on", billing="prepaid",
+             scheduler="slurm", slurm_options=("--gres=gpu:1", "--time=01:00:00"))
+    env = f"PATH={bin_dir}:/usr/bin:/bin"
+
+    def transport(host: Host) -> Transport:
+        return Transport(host, prefix=("env", env, f"FAKE_SLURM={tmp_path}", "bash", "-c"))
+    return h, transport
+
+
+def test_slurm_jobs_are_submitted_polled_and_cancelled(tmp_path: Path) -> None:
+    h, transport = _slurm(tmp_path)
+    t = transport(h)
+    job = t.start_job("echo trained > done.txt")
+    assert _settled(t, job)["exit_code"] == 0
+    assert (tmp_path / "remote/done.txt").read_text() == "trained\n"
+    log = (tmp_path / "sbatch.log").read_text()
+    assert f"--job-name=tarlab-{job}" in log and "--gres=gpu:1 --time=01:00:00" in log
+    long = t.start_job("sleep 30")
+    assert _until(lambda: t.job(long, 0)["state"] == "running")
+    t.kill(long)
+    assert _until(lambda: t.job(long, 0)["state"] == "stopped")
+    assert t.resume(long) == 1
+    t.kill(long)
+
+
+def test_slurm_config_needs_an_always_on_login_node(tmp_path: Path) -> None:
+    path = tmp_path / "remote.toml"
+    path.write_text('[hosts.c]\nssh = "hpc"\nworkdir = "/w"\nscheduler = "slurm"\n')
+    with pytest.raises(RemoteError, match="always_on"):
+        config.load(path)
+    path.write_text('[hosts.c]\nssh = "hpc"\nworkdir = "/w"\nscheduler = "slurm"\n'
+                    'start = "always_on"\nslurm_options = ["--gres=gpu:1"]\n')
+    [c] = config.load(path).values()
+    assert c.scheduler == "slurm" and c.slurm_options == ("--gres=gpu:1",)
+    assert not c.platform_stops
+
+
+def test_releasing_a_slurm_lease_cancels_and_reports_its_unfinished_jobs(tmp_path: Path) -> None:
+    h, transport = _slurm(tmp_path)
+    model = FakeModel([decision([remote_order()]), decision(), decision(), decision()])
+    clock = Clock()
+    lab, _ = make_lab(tmp_path, model, [WorkResult("done", "started a run")], clock=clock,
+                      remote_hosts={"hpc": h}, remote_transport=transport)
+    approve_topic(lab)
+    lab.step()  # always on: the lease starts at once
+    job = transport(h).start_job("sleep 60")
+    assert _until(lambda: transport(h).job(job, 0)["state"] == "running")
+    clock.offset = timedelta(hours=9)  # past the 8 h cap
+    lab.step()
+    [ended] = lab._events(LEASE_ENDED)
+    assert [j["job"] for j in ended.payload["interrupted"]] == [job]
+    assert _until(lambda: transport(h).job(job, 0)["state"] == "stopped")  # scancel'd
+    charter = lab.charter()
+    assert charter is not None and f"{job}: sleep 60" in lab.context(charter)
+    assert "remote_job_resume" in lab.context(charter)
+    lab.ledger.append("remote.call", "o9", {"tool": "remote_job_resume", "job_id": job,
+                                            "is_error": False})
+    assert remote_lab.interrupted(lab) is None
+
+
+def test_an_order_can_name_its_machine(tmp_path: Path) -> None:
+    big = Host("big", "big", str(tmp_path / "r1"), "A100", usd_per_hour=0.5,
+               price_note="dear", shutdown_command="true")
+    small = Host("small", "small", str(tmp_path / "r2"), "RTX 4090", usd_per_hour=0.1,
+                 price_note="cheap", shutdown_command="true")
+    model = FakeModel([decision([remote_order(host="small"), remote_order(host="nope")]),
+                       decision([remote_order(host="big")]), decision()])
+    lab, _ = make_lab(tmp_path, model, [], clock=Clock(),
+                      remote_hosts={"big": big, "small": small}, remote_transport=local)
+    approve_topic(lab)
+    lab.step()
+    [q] = lab.questions().values()
+    assert q.payload["host"] == "small"  # not the first configured one
+    [r] = lab._events("lab.order_rejected")
+    assert "no remote machine 'nope'" in r.payload["reason"] and "big, small" in r.payload["reason"]
+    lab.step()  # big while small is being started: one machine at a time
+    reasons = [e.payload["reason"] for e in lab._events("lab.order_rejected")]
+    assert "small is being started" in reasons[-1]
+    charter = lab.charter()
+    assert charter is not None and "`host` names one" in lab.context(charter)

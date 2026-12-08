@@ -82,26 +82,74 @@ def remote_lines(lab: Lab) -> list[str]:
     lease = remote_lease(lab)
     lines = [("## Remote GPU machines (set `compute` to \"remote\" on engineer or "
              "final_eval orders that need one; the platform uses the running machine, else "
-             "the first below whose worst-case cost fits the remaining budget)")]
+             "the first below whose worst-case cost fits the remaining budget; `host` names "
+             "one instead, e.g. for the GPU memory a run needs; one machine at a time)")]
     for h in hosts.values():
         price = h.price_note or "price not configured"
         state = ("RUNNING (lease open)" if lease and lease["lease"]["meta"]["host"] == h.name
                  else "stopped: asking for it makes the platform ask the user to start it"
                  if h.start == "manual" else "available")
+        sched = ", Slurm cluster (jobs wait in its queue)" if h.scheduler == "slurm" else ""
         lines.append(f"- {h.name}: {h.gpu or 'GPU unknown'}, {price}, {h.billing} billing, "
-                     f"{_idle_note(h)}, cap {h.max_hours:g} h; "
+                     f"{_idle_note(h)}, cap {h.max_hours:g} h{sched}; "
                      f"{state}")
     if waiting := held(lab):
         lines.append(f"- waiting for the machine: {', '.join(o['order_id'] for o in waiting)}")
+    if (cut := interrupted(lab)):
+        lines.append(f"- jobs stopped unfinished when {cut['host']} was released "
+                     f"({cut['reason']}); an engineer remote order can continue them with "
+                     "remote_job_resume (they resume from their checkpoints, if the machine's "
+                     "disk was kept): "
+                     + "; ".join(f"{j['job']}: {str(j['command'])[:160]}" for j in cut["jobs"]))
     return lines
+
+
+def interrupted(lab: Lab) -> dict[str, Any] | None:
+    """The jobs the last released machine left unfinished and no order has resumed since."""
+    ended = [e for e in lab._events(LEASE_ENDED) if e.payload.get("interrupted")]
+    if not ended:
+        return None
+    last = ended[-1]
+    resumed = {str(e.payload.get("job_id")) for e in lab._events("remote.call")
+               if e.seq > last.seq and e.payload.get("tool") == "remote_job_resume"
+               and not e.payload.get("is_error")}
+    jobs = [j for j in last.payload["interrupted"] if j["job"] not in resumed]
+    if not jobs:
+        return None
+    return {"host": last.payload.get("host", ""), "reason": last.payload["reason"],
+            "jobs": jobs}
 
 
 # ---- orders -----------------------------------------------------------------------
 
+def _pinned(lab: Lab, name: str) -> tuple[Host | None, str]:
+    """The machine an order names (``host``), or why it cannot have it: one remote machine
+    per project at a time, so not while another runs or is being started."""
+    hosts = lab.remote_hosts or {}
+    if name not in hosts:
+        return None, (f"no remote machine {name!r} is configured; configured: "
+                      f"{', '.join(hosts) or 'none'}")
+    lease = remote_lease(lab)
+    busy = (lease["lease"]["meta"]["host"] if lease is not None else
+            next((q.payload.get("host") for q in lab.questions().values()
+                  if q.payload.get("purpose") == "remote_start"), None))
+    if busy and busy != name:
+        state = "is running" if lease is not None else "is being started"
+        return None, (f"{busy} {state} for this project and only one remote machine is used "
+                      f"at a time; use {busy} (leave `host` empty) or dispatch the order for "
+                      f"{name} after {busy} is released")
+    return hosts[name], ""
+
+
 def remote_order(lab: Lab, oid: str, o: Mapping[str, Any], minutes: float, kind: str,
                   charter: Charter) -> None:
     left = charter.budget_usd - lab.spend().usd
-    host = remote_host(lab, left)
+    if (name := str(o.get("host") or "").strip()):
+        host, why = _pinned(lab, name)
+        if host is None:
+            return lab._reject(oid, why)
+    else:
+        host = remote_host(lab, left)
     if host is None:
         return lab._reject(oid, "no remote machine is configured (remote.toml); run it "
                                  "on this machine or change the plan")
@@ -109,7 +157,7 @@ def remote_order(lab: Lab, oid: str, o: Mapping[str, Any], minutes: float, kind:
         return dispatch_remote(lab, oid, o, minutes, kind, host, charter)
     worst = host.marginal_usd_per_hour * host.max_hours
     if worst > left:
-        others = len(lab.remote_hosts or {}) - 1
+        others = 0 if name else len(lab.remote_hosts or {}) - 1
         return lab._reject(oid, f"starting {host.name} could cost up to ${worst:.2f} "
                                  f"({host.max_hours:g} h at {host.price_note}), more than "
                                  f"the ${left:.2f} left in the budget"
@@ -271,7 +319,7 @@ def remote_upkeep(lab: Lab) -> None:
         return None
     try:
         transport = lab.remote_transport(host)
-        running = [j for j in transport.jobs() if transport.job(j, 1)["state"] == "running"]
+        running = transport.unfinished()
     except RemoteError:
         running = []
     if not running:
@@ -303,9 +351,17 @@ def stop_remote(lab: Lab, reason: str) -> None:
     name = lease["lease"]["meta"]["host"]
     host = (lab.remote_hosts or {}).get(name)
     pulled: list[str] = []
+    cut: list[dict[str, object]] = []
     stopped = problem = ""
     if host is not None:
         transport = lab.remote_transport(host)
+        try:
+            cut = transport.unfinished()
+            if host.scheduler == "slurm":  # the cluster would run them on, unwatched
+                for j in cut:
+                    transport.kill(str(j["job"]))
+        except RemoteError:
+            pass
         try:
             pulled = transport.pull("results", lab.kernel.project.workspace,
                                     exclude=("results/final",))
@@ -323,7 +379,8 @@ def stop_remote(lab: Lab, reason: str) -> None:
     usd = hours * float(lease["lease"]["usd_per_hour"])
     lab.ledger.append(LEASE_ENDED, None, {
         "lease_id": lease["lease"]["id"], "hours": round(hours, 4), "usd": round(usd, 4),
-        "reason": reason, "pulled": len(pulled), "stop": stopped, "problem": problem})
+        "reason": reason, "pulled": len(pulled), "stop": stopped, "problem": problem,
+        "host": name, "interrupted": cut})
     charter = lab.charter()
     lang = charter.chat_language if charter else "en"
     note = pick(lang, "已经关机" if stopped == "stopped" else

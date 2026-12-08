@@ -39,7 +39,7 @@ import math
 import os
 import re
 import secrets
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,6 +52,7 @@ PROFILE = "profile.md"
 IMPORTS = "imports"
 REVIEWS = "reviews"
 USAGE = "usage.jsonl"
+EVIDENCE = "evidence"  # in the group's directory: files kept for entries whose holder left
 _RECORD = {IMPORTS: "import.json", REVIEWS: "review.json"}
 # While the memory has at most this many entries, every entry is a candidate for the model
 # to pick from, so a query in one language finds entries written in another.
@@ -306,6 +307,45 @@ class Memory:
         self._write(entry, keep=raw)
         path.unlink()
         return entry
+
+    def held(self, entry: Entry) -> list[int]:
+        """Indexes of the sources of a group entry that only its author can reach (project
+        files, import snapshots), which nobody can check once the author is gone."""
+        return [i for i, s in enumerate(entry.sources)
+                if ("file" in s or "snapshot" in s) and not s.get("archived")
+                and s.get("holder", entry.author) not in ("", "group")]
+
+    def archive(self, entry_id: str, locate: Callable[[Entry, dict[str, Any]], Path | None]
+                ) -> list[str]:
+        """Copy the files a group entry rests on into the group's directory (``evidence/``),
+        so the group keeps them when their holder leaves; ``locate`` finds a source's file.
+        A file whose hash differs from the one recorded is not copied (it changed since the
+        entry was written). Returns one line per source handled."""
+        scope, path = self._path(entry_id)
+        entry, raw = self._read(path, scope)
+        if scope != "group":
+            raise ValueError(f"{entry_id} is not in the group's memory")
+        self._mine(entry, "archive the evidence of")
+        sources, notes = [dict(s) for s in entry.sources], []
+        for i in self.held(entry):
+            s, name = sources[i], str(sources[i].get("file") or sources[i].get("snapshot"))
+            found = locate(entry, s)
+            if found is None or not found.is_file():
+                notes.append(f"{name}: not found")
+                continue
+            data = found.read_bytes()
+            if s.get("sha256") and hashlib.sha256(data).hexdigest() != s["sha256"]:
+                notes.append(f"{name}: changed since the entry was written, not copied")
+                continue
+            rel = f"{EVIDENCE}/{entry.id}/{i:02d}-{Path(name).name}"
+            dest = self._dir("group") / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            s.update(archived=rel, held_by=s.get("holder", entry.author), holder="group")
+            notes.append(f"{name}: copied to {rel}")
+        if any("archived" in s for s in sources):
+            self._write(replace(entry, sources=tuple(sources)), keep=raw)
+        return notes
 
     def search(self, query: str, limit: int = 5, *, stale: bool = True) -> list[Entry]:
         """Entries sharing the most informative words with ``query``; rarer words count

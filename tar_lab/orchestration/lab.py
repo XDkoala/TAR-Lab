@@ -50,6 +50,7 @@ from tar_lab.memory.store import Memory, profile_brief
 from tar_lab.memory.store import brief as memory_brief
 from tar_lab.remote.config import Host
 from tar_lab.remote.transport import Transport
+from tar_lab.tools import rebuttal
 
 from . import remote_lab
 from .kernel import Kernel
@@ -1225,6 +1226,8 @@ class Lab:
             self._apply_once(ev.seq, decision, charter)
             charter = self.charter() or charter
         if decision.finish:
+            if charter.entry == "review" and self._reply_held(ev.seq):
+                return
             if self._finish_confirmed(ev.seq, decision, charter) \
                     and not self._events("project.finished"):
                 self.ledger.append("project.finished", None, {"summary": decision.final_summary})
@@ -1555,6 +1558,24 @@ class Lab:
         return {"remote_modified": list(last["changed_remote"]),
                 "remote_in_results": list(last["sealed_in_results"])}
 
+    def _reply_held(self, seq: int) -> bool:
+        """Hold back finishing a project that answers reviews while its reply fails the
+        point-by-point check (``tar_lab.tools.rebuttal``), at most ``MAX_APPROVAL_HOLDS``
+        times; then the finish question goes out with the problems stated."""
+        problems = rebuttal.problems(self.kernel.project.workspace)
+        if not problems:
+            return False
+        held = [e for e in self._events("lab.question_held")
+                if e.payload.get("point") == "review_response"]
+        if any(e.payload["qid"] == f"q{seq}-finish" for e in held):
+            return True
+        if len(held) >= MAX_APPROVAL_HOLDS:
+            return False
+        self.ledger.append("lab.question_held", None, {
+            "qid": f"q{seq}-finish", "point": "review_response",
+            "problems": [f"The reply to the reviews fails its check: {p}" for p in problems]})
+        return True
+
     def _finish_confirmed(self, seq: int, decision: Decision, charter: Charter) -> bool:
         """Ask once per finishing decision; only an explicit yes (or a timeout default that
         is yes) ends the project. Any other answer wakes the main agent to continue."""
@@ -1568,6 +1589,11 @@ class Lab:
                         f"`tarlab memory drafts {self.kernel.project.root}`。",
                         f"\n\n{drafts} research-memory drafts wait for your confirmation: "
                         f"`tarlab memory drafts {self.kernel.project.root}`.") if drafts else ""
+            if charter.entry == "review" and (gaps := rebuttal.problems(
+                    self.kernel.project.workspace)):
+                memo += pick(charter.chat_language, "\n\n对审稿意见的回复仍未通过逐条检查：\n",
+                             "\n\nThe reply to the reviews still fails its check:\n") \
+                    + "\n".join(f"- {g}" for g in gaps)
             payload = {"qid": qid, "kind": "approval", "purpose": "finish",
                        "text": pick(charter.chat_language,
                                     f"主 Agent 提议结束项目。\n\n{decision.final_summary}\n\n"

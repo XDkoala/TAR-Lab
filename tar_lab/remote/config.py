@@ -22,6 +22,19 @@ it with ``shutdown_command`` once it is idle or its time cap is reached::
     max_hours = 8             # hard cap per lease
     watchdog_minutes = 60     # the machine stops itself when the platform has been out of
                               # touch this long and no job has run meanwhile; 0: no watchdog
+
+A cluster's login node that hands jobs to Slurm is ``scheduler = "slurm"`` with
+``start = "always_on"``: background jobs are submitted with ``sbatch`` (plus
+``slurm_options``, e.g. ``["--gres=gpu:1", "--time=08:00:00"]``), wait in its queue and are
+cancelled with ``scancel``; the platform never stops such a machine::
+
+    [hosts.cluster]
+    ssh = "hpc"
+    workdir = "/scratch/me/tarlab"
+    start = "always_on"
+    billing = "prepaid"
+    scheduler = "slurm"
+    slurm_options = ["--partition=gpu", "--gres=gpu:1", "--time=08:00:00"]
 """
 
 from __future__ import annotations
@@ -52,6 +65,8 @@ class Host:
     idle_minutes: float = 20.0
     max_hours: float = 8.0
     watchdog_minutes: float = 60.0
+    scheduler: Literal["none", "slurm"] = "none"
+    slurm_options: tuple[str, ...] = ()
 
     @property
     def platform_stops(self) -> bool:
@@ -115,9 +130,17 @@ def _host(name: str, raw: dict[str, Any], rates: dict[str, float]) -> Host:
         raise ValueError("`billing` must be hourly or prepaid")
     if start not in ("manual", "always_on"):
         raise ValueError("`start` must be manual or always_on")
+    scheduler = raw.get("scheduler", "none")
+    if scheduler not in ("none", "slurm"):
+        raise ValueError("`scheduler` must be none or slurm")
+    if scheduler == "slurm" and start != "always_on":
+        raise ValueError("a Slurm cluster's login node is `start = \"always_on\"`")
+    options = raw.get("slurm_options", [])
+    if not isinstance(options, list) or not all(isinstance(o, str) for o in options):
+        raise ValueError("`slurm_options` must be a list of strings")
     return Host(name, str(raw["ssh"]), workdir, str(raw.get("gpu", "")),
                 str(raw.get("provider", "")), per_hour * rates[currency],
                 f"{per_hour:g} {currency}/h" if per_hour else "", billing, start,
                 str(raw.get("shutdown_command", "shutdown")),
                 float(raw.get("idle_minutes", 20.0)), float(raw.get("max_hours", 8.0)),
-                float(raw.get("watchdog_minutes", 60.0)))
+                float(raw.get("watchdog_minutes", 60.0)), scheduler, tuple(options))

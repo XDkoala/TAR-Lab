@@ -12,9 +12,13 @@ machine (``start_watchdog``) reads it: when the platform has been out of touch a
 has run for the configured time, the machine stops itself, so a platform that died or lost
 its network does not leave a billed machine on. It never interrupts a running job.
 
-Long commands run as background jobs (``setsid nohup``) under ``.tarlab/jobs/<id>/`` in the
-remote work directory (``log``, ``exit``, ``pid``), so a dropped connection or a tool
-timeout does not kill a training run.
+Long commands run as background jobs (``setsid nohup``, or ``sbatch`` on a Slurm host) under
+``.tarlab/jobs/<id>/`` in the remote work directory (``run.sh``, ``log``, ``exit``, ``pid``),
+so a dropped connection or a tool timeout does not kill a training run. Exclusive jobs take
+a lock on the GPU (``flock``), so a second one waits, queued, until the first ends. Each
+job has ``TARLAB_CHECKPOINT_DIR`` (``checkpoints/<id>/``) and ``TARLAB_RESUME`` (0, or how
+many times it was resumed): a job the machine's time cap stopped is resumed with the same
+command and loads its last checkpoint.
 """
 
 from __future__ import annotations
@@ -148,37 +152,103 @@ class Transport:
     def run(self, command: str, timeout: float) -> Completed:
         return self.sh(f"bash -lc {shlex.quote(command)}", timeout=timeout)
 
-    def start_job(self, command: str) -> str:
+    def start_job(self, command: str, *, exclusive: bool = True) -> str:
+        """Start ``command`` as a background job; returns its id. An ``exclusive`` job waits
+        (``queued``) while another exclusive job runs, so runs on one GPU go one after
+        another; on a Slurm host the scheduler's queue does that."""
         job = f"j{secrets.token_hex(4)}"
         d = f"{JOBS}/{job}"
-        inner = f"(\n{command}\n)\nprintf '%s' $? > {d}/exit"  # a subshell: `exit` in it
-        script = (f"mkdir -p {d} && printf '%s' {shlex.quote(command)} > {d}/command && "
-                  f"(setsid nohup bash -lc {shlex.quote(inner)} > {d}/log 2>&1 < /dev/null & "
-                  f"echo $! > {d}/pid) && echo started")
-        done = self.sh(script, timeout=60)
+        done = self.sh(f"mkdir -p {d} && printf '%s' {shlex.quote(command)} > {d}/command && "
+                       f"printf '%s' {int(exclusive)} > {d}/exclusive && echo made", timeout=60)
+        if not done.ok or "made" not in done.stdout:
+            raise RemoteError(f"could not start the job: {(done.stderr or done.stdout)[:500]}")
+        self._launch(job, command, 0, exclusive)
+        return job
+
+    def resume(self, job: str) -> int:
+        """Start a job that stopped (the machine was stopped, or it failed) again with the
+        same command, ``TARLAB_RESUME`` set to how many times it was resumed; returns that
+        number. The command picks up its checkpoints from ``TARLAB_CHECKPOINT_DIR``."""
+        state = self.job(job, 0)
+        if state["state"] in ("running", "queued"):
+            raise RemoteError(f"job {job} is {state['state']}")
+        if state["state"] == "finished" and state["exit_code"] == 0:
+            raise RemoteError(f"job {job} finished successfully; nothing to resume")
+        d = self._job_dir(job)
+        done = self.sh(f"n=$(( $(cat {d}/resumes 2>/dev/null || echo 0) + 1 )) && "
+                       f"printf '%s' $n > {d}/resumes && rm -f {d}/exit {d}/started && "
+                       f"echo \"--- resumed ($n) $(date -u +%FT%TZ) ---\" >> {d}/log && "
+                       f"echo $n; cat {d}/exclusive 2>/dev/null; echo; cat {d}/command",
+                       timeout=60)
+        lines = done.stdout.split("\n", 2)
+        if not done.ok or len(lines) < 3 or not lines[0].strip().isdigit():
+            raise RemoteError(f"could not resume {job}: {(done.stderr or done.stdout)[:300]}")
+        n = int(lines[0])
+        self._launch(job, lines[2], n, lines[1].strip() != "0")
+        return n
+
+    def _launch(self, job: str, command: str, resumes: int, exclusive: bool) -> None:
+        d, wd = f"{JOBS}/{job}", shlex.quote(self.workdir)
+        ckpt = f"{wd}/checkpoints/{job}"
+        lock = (f"if command -v flock >/dev/null 2>&1; then exec 9> {wd}/.tarlab/gpu.lock; "
+                "flock 9; fi\n" if exclusive and self.host.scheduler == "none" else "")
+        script = (f"#!/bin/bash -l\ncd {wd}\nexport TARLAB_JOB_ID={job} TARLAB_CHECKPOINT_DIR={ckpt} "
+                  f"TARLAB_RESUME={resumes}\nmkdir -p {ckpt}\n{lock}touch {d}/started\n"
+                  f"(\n{command}\n)\nprintf '%s' $? > {d}/exit\n")  # a subshell: `exit` in it
+        if self.host.scheduler == "slurm":
+            options = " ".join(shlex.quote(o) for o in self.host.slurm_options)
+            run = (f"sbatch --parsable --job-name=tarlab-{job} --output={d}/log "
+                   f"--open-mode=append --chdir={wd} {options} {d}/run.sh > {d}/slurm_id "
+                   f"&& echo started")
+        else:
+            run = (f"(setsid nohup bash -l {d}/run.sh >> {d}/log 2>&1 < /dev/null & "
+                   f"echo $! > {d}/pid) && echo started")
+        done = self.sh(f"cat > {d}/run.sh && {run}", timeout=60, stdin=script.encode())
         if not done.ok or "started" not in done.stdout:
             raise RemoteError(f"could not start the job: {(done.stderr or done.stdout)[:500]}")
-        return job
 
     def job(self, job: str, tail: int = 60) -> dict[str, object]:
         d = self._job_dir(job)
+        if self.host.scheduler == "slurm":
+            alive = (f"s=$(squeue -h -j \"$(cat {d}/slurm_id 2>/dev/null)\" -o %T 2>/dev/null); "
+                     "case \"$s\" in PENDING|CONFIGURING|REQUEUED*) echo queued;; "
+                     "RUNNING|COMPLETING|SUSPENDED) echo running;; *) echo stopped;; esac")
+        else:
+            alive = (f"if kill -0 \"$(cat {d}/pid 2>/dev/null)\" 2>/dev/null; then "
+                     f"if test -f {d}/started; then echo running; else echo queued; fi; "
+                     "else echo stopped; fi")
         done = self.sh(f"test -d {d} || {{ echo missing; exit 3; }}; "
                        f"if test -f {d}/exit; then echo \"exit $(cat {d}/exit)\"; "
-                       f"elif kill -0 \"$(cat {d}/pid 2>/dev/null)\" 2>/dev/null; then "
-                       f"echo running; else echo stopped; fi; tail -n {int(tail)} {d}/log",
+                       f"else {alive}; fi; echo \"$(cat {d}/resumes 2>/dev/null || echo 0)\"; "
+                       f"tail -n {int(tail)} {d}/log 2>/dev/null; true",
                        timeout=60)
         if done.code == 3:
             raise RemoteError(f"no job {job}")
-        first, _, log = done.stdout.partition("\n")
+        first, _, rest = done.stdout.partition("\n")
+        resumes, _, log = rest.partition("\n")
         state, _, code = first.partition(" ")
         return {"job": job, "state": "finished" if state == "exit" else state,
                 "exit_code": int(code) if code.strip().lstrip("-").isdigit() else None,
-                "log_tail": log}
+                "resumes": int(resumes) if resumes.strip().isdigit() else 0,
+                "log_tail": log if tail else ""}
 
     def kill(self, job: str) -> None:
         d = self._job_dir(job)
+        if self.host.scheduler == "slurm":
+            self.sh(f"scancel \"$(cat {d}/slurm_id 2>/dev/null)\" 2>/dev/null; true", timeout=60)
+            return
         self.sh(f"pid=$(cat {d}/pid 2>/dev/null) && kill -TERM -- -$pid 2>/dev/null; "
                 f"kill -TERM $pid 2>/dev/null; true", timeout=60)
+
+    def unfinished(self) -> list[dict[str, object]]:
+        """The jobs still running or queued, with their commands."""
+        out: list[dict[str, object]] = []
+        for j in self.jobs():
+            state = self.job(j, 0)
+            if state["state"] in ("running", "queued"):
+                done = self.sh(f"cat {self._job_dir(j)}/command", timeout=60)
+                out.append({"job": j, "state": state["state"], "command": done.stdout[:500]})
+        return out
 
     def jobs(self) -> list[str]:
         done = self.sh(f"ls {JOBS} 2>/dev/null || true", timeout=60)

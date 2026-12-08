@@ -430,6 +430,25 @@ def onboard(direction: str, language: str = "Chinese", memory: Memory | None = N
             "usage": asdict(pack.usage), "usd": estimate_usd(model, pack.usage)}
 
 
+def handoff(paths: Sequence[Path], memory: Memory | None = None, *,
+            draft: bool = False) -> dict[str, Any]:
+    """What the user should settle before leaving the group (``tar_lab.orchestration.handoff``).
+    With ``draft``, the main agent drafts memory entries for every project that has open items
+    and no drafts waiting (blocks for the model); the drafts wait for the user."""
+    from . import handoff as handover
+
+    memory = memory or Memory()
+    report = handover.check(paths, memory)
+    if draft:
+        for p in report["projects"]:
+            if handover.open_items(p) and not p["pending_drafts"] and p["status"] != "intake":
+                try:
+                    p["new_drafts"] = [d["draft_id"] for d in draft_memories(Path(p["root"]))]
+                except RuntimeError as exc:
+                    p["draft_error"] = str(exc)[:300]
+    return report
+
+
 def tidy_memory(language: str = "Chinese", memory: Memory | None = None) -> dict[str, Any]:
     """Have the main agent's model look for duplicates and contradictions in the memory; the
     merges it proposes wait for the user (``accept_merge``). Blocks for the model."""

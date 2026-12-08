@@ -7,7 +7,8 @@ platform starts and stops it; agents never do). Rules:
 - Files go up from the workspace (``remote_push``) and come back only from ``results/``
   (``remote_pull``), never into ``results/final/``.
 - Long commands are background jobs (``remote_job_start``), which survive dropped
-  connections; poll them with ``remote_job``.
+  connections and, exclusive by default, wait their turn for the GPU; poll them with
+  ``remote_job``, and resume one the machine's stop interrupted with ``remote_job_resume``.
 - In the sealed final evaluation only ``remote_final`` (and polling) is allowed: the
   command must be written in ``eval/final/protocol.md``; the platform uploads every sealed
   file, checks the remote copies against the seal, runs the command once as a batch job,
@@ -54,12 +55,22 @@ TOOLS = [
             "timeout_minutes": {"type": "number", "default": 5, "maximum": MAX_RUN_MINUTES}}}),
     types.Tool(name="remote_job_start", description=(
         "Start a long command as a background job in the remote work directory; it keeps "
-        "running if the connection drops. Returns a job id."),
+        "running if the connection drops. Returns a job id. An `exclusive` job (the default) "
+        "waits, queued, while another exclusive job uses the GPU; set it false only for "
+        "light work beside a run. The job's environment has TARLAB_CHECKPOINT_DIR: save "
+        "checkpoints there regularly, and when TARLAB_RESUME is above 0 load the latest "
+        "one, so a run the machine's time cap stopped continues with remote_job_resume."),
         input_schema={"type": "object", "required": ["command"],
-                      "properties": {"command": {"type": "string"}}}),
+                      "properties": {"command": {"type": "string"},
+                                     "exclusive": {"type": "boolean", "default": True}}}),
+    types.Tool(name="remote_job_resume", description=(
+        "Start a stopped or failed job again with its command (TARLAB_RESUME counts the "
+        "resumes); it continues from its checkpoints if it saves them."),
+        input_schema={"type": "object", "required": ["job_id"],
+                      "properties": {"job_id": {"type": "string"}}}),
     types.Tool(name="remote_job", description=(
-        "A background job's state (running, finished with its exit code, or stopped) and "
-        "the end of its log."),
+        "A background job's state (queued, running, finished with its exit code, or "
+        "stopped), how many times it was resumed, and the end of its log."),
         input_schema={"type": "object", "required": ["job_id"], "properties": {
             "job_id": {"type": "string"},
             "tail_lines": {"type": "integer", "default": 60, "maximum": 400}}}),
@@ -159,8 +170,12 @@ class RemoteServer:
             return {"exit_code": done.code, "stdout": done.stdout[-20000:],
                     "stderr": done.stderr[-10000:]}
         if name == "remote_job_start":
-            record["job_id"] = job = t.start_job(str(args["command"]))
+            record["job_id"] = job = t.start_job(str(args["command"]),
+                                                 exclusive=bool(args.get("exclusive", True)))
             return {"job_id": job}
+        if name == "remote_job_resume":
+            record["job_id"] = job = str(args["job_id"])
+            return {"job_id": job, "resumes": t.resume(job)}
         if name == "remote_job":
             return t.job(str(args["job_id"]), min(int(args.get("tail_lines", 60)), 400))
         if name == "remote_job_kill":
