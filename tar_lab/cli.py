@@ -412,6 +412,16 @@ def build_parser() -> argparse.ArgumentParser:
     um.add_parser("workspace", help="create the project's Undermind workspace").add_argument(
         "project", type=Path)
 
+    rem = groups.add_parser("remote", help="remote GPU machines (remote.toml)"
+                            ).add_subparsers(dest="command", required=True)
+    rem_check = rem.add_parser("check", help="list the configured machines; with a name, "
+                                             "check that it answers over SSH (GPU, disk)")
+    rem_check.add_argument("host", nargs="?")
+    rem_serve = rem.add_parser("serve", help="stdio MCP server for one work order (agents)")
+    rem_serve.add_argument("--ledger", type=Path, required=True)
+    rem_serve.add_argument("--order", required=True)
+    rem_serve.add_argument("--workspace", type=Path, required=True)
+    rem_serve.add_argument("--final", action="store_true")
     lit = groups.add_parser("literature", help="open literature sources (Undermind fallback)"
                             ).add_subparsers(dest="command", required=True)
     lit_serve = lit.add_parser("serve", help="stdio MCP server for agents")
@@ -758,6 +768,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         _print_json(anyio.run(Literature().search, args.query, args.limit, args.year_from))
         return 0
+    if args.group == "remote":
+        return _remote_command(args)
     if args.group == "api":
         from .integrations.api import ApiConfig
         from .integrations.api import executors as api_executors
@@ -1065,6 +1077,42 @@ def _print_drafts(drafts: Sequence[Mapping[str, Any]]) -> None:
               f"{d['text'][:600]}{tags}\n  evidence: {', '.join(d.get('evidence', [])) or '-'}")
     if not drafts:
         print("No drafts.")
+
+
+def _remote_command(args: argparse.Namespace) -> int:
+    from .remote import config
+    from .remote.transport import Transport
+
+    if args.command == "serve":
+        from .remote.server import run_stdio as remote_stdio
+
+        remote_stdio(args.ledger, args.order, args.workspace, args.final)
+        return 0
+    try:
+        hosts = config.load()
+    except config.RemoteError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if not hosts:
+        print(f"No machines configured; see `{config.config_path()}` "
+              "(format in tar_lab/remote/config.py).")
+        return 0
+    if args.host is None:
+        for h in hosts.values():
+            print(f"{h.name}: ssh {h.ssh}, {h.workdir}, {h.gpu or '?'}, "
+                  f"{h.price_note or 'no price'} ({h.billing}, start {h.start})")
+        return 0
+    host = hosts.get(args.host)
+    if host is None:
+        print(f"No machine {args.host!r} in {config.config_path()}", file=sys.stderr)
+        return 1
+    try:
+        facts = Transport(host).probe()
+    except config.RemoteError as exc:
+        print(f"{host.name}: {exc}", file=sys.stderr)
+        return 1
+    print(f"{host.name}: reachable; GPU {facts['gpu']}; disk {facts['disk']}")
+    return 0
 
 
 def _eval_command(args: argparse.Namespace) -> int:

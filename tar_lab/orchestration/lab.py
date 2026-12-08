@@ -48,9 +48,13 @@ from tar_lab.integrations.cli_agents.process import quota_error
 from tar_lab.memory import recall
 from tar_lab.memory.store import Memory, profile_brief
 from tar_lab.memory.store import brief as memory_brief
+from tar_lab.remote.config import Host
+from tar_lab.remote.transport import Transport
 
+from . import remote_lab
 from .kernel import Kernel
 from .notify import ConsoleNotifier, NotificationError, Notifier
+from .remote_lab import REMOTE_ROLES
 
 _T = TypeVar("_T")
 
@@ -220,6 +224,9 @@ class Lab:
     venue_facts: Callable[[str, datetime], dict[str, Any]] | None = None
     # The user's research memory across projects (tar_lab.memory); ``None`` leaves it out.
     memory: Memory | None = None
+    # Remote GPU machines (tar_lab.remote, ``remote.toml``); ``None`` or empty: none.
+    remote_hosts: Mapping[str, Host] | None = None
+    remote_transport: Callable[[Host], Transport] = Transport
     _workers: dict[str, threading.Thread] = field(default_factory=dict, init=False, repr=False)
     _recovered: bool = field(default=False, init=False, repr=False)
     _findings: list[preflight.Finding] | None = field(default=None, init=False, repr=False)
@@ -569,6 +576,8 @@ class Lab:
                 continue
             if status in ("finished", "suspended", "intake"):
                 self._join_worker()
+                if status != "intake":
+                    remote_lab.stop_remote(self, f"the project is {status}")
                 return status
             if status in ("waiting", "error"):
                 sleep(poll_seconds)
@@ -584,6 +593,7 @@ class Lab:
                 return "working"
             return "intake"
         if status is not None:
+            remote_lab.stop_remote(self, f"the project is {status}")
             return status
         charter = self.charter()
         assert charter is not None
@@ -606,6 +616,8 @@ class Lab:
         self._budget_replies(self.charter() or charter)
         self._charter_replies(self.charter() or charter)
         self._rerun_replies(charter)
+        remote_lab.remote_replies(self, charter)
+        remote_lab.remote_upkeep(self)
         self._human_review_replies()
         self._human_reviews(charter)
         self._verify_seals(charter)
@@ -1162,7 +1174,7 @@ class Lab:
                                      decision.final_summary)
             return
         handled = (set(self.ledger.orders())
-                   | {e.order_id for e in self._events("lab.order_rejected")}
+                   | {e.order_id for e in self._events("lab.order_rejected", "remote.held")}
                    | {e.payload.get("order_id") for e in self._events("user.question")})
         remaining_minutes = (charter.deadline_hours - self._elapsed_hours()) * 60
         self._pick_for_orders(ev.seq, {
@@ -1181,6 +1193,9 @@ class Lab:
             kind = o.get("kind", "work")
             if (gate := self._gate(autonomy.stage_of(o), charter, o)):
                 self._reject(oid, gate)
+            elif o.get("compute") == "remote" and o["role"] in REMOTE_ROLES \
+                    and kind in ("work", "final_eval"):
+                remote_lab.remote_order(self, oid, o, minutes, kind, charter)
             elif kind == "engine":
                 self._submit_engine(oid, o, minutes)
             elif kind == "final_eval":
@@ -1374,7 +1389,8 @@ class Lab:
                 and st.status in ("done", "running", "pending", "interrupted")]
 
     def _submit_final_eval(self, oid: str, o: Mapping[str, Any], minutes: float,
-                           charter: Charter, *, approved: bool = False) -> None:
+                           charter: Charter, *, approved: bool = False,
+                           params: Mapping[str, Any] | None = None) -> None:
         """Seal ``eval/final/`` and the frozen candidate, then run the protocol once. Another
         final evaluation is looking at the test set again, so only the user can allow it."""
         ws = self.kernel.project.workspace
@@ -1389,6 +1405,7 @@ class Lab:
             qid = f"{oid}-rerun"
             payload = {"qid": qid, "kind": "approval", "purpose": "final_rerun",
                        "order_id": oid, "order": dict(o), "minutes": minutes,
+                       "params": dict(params or {}),
                        "text": pick(lang,
                                     f"主 Agent 想再跑一次封存的最终评估（之前已经跑过："
                                     f"{', '.join(earlier)}）。看过最终结果后再评估，相当于"
@@ -1409,7 +1426,7 @@ class Lab:
         self.ledger.append("eval.sealed", oid, {"files": seal.fingerprint(ws),
                                                 "rerun": bool(earlier)})
         self.kernel.submit(self._work_order(oid, o, minutes, role="engineer",
-                                            params={"final_eval": True}))
+                                            params={"final_eval": True, **(params or {})}))
         return None
 
     def _rerun_replies(self, charter: Charter) -> None:
@@ -1425,7 +1442,7 @@ class Lab:
                                {"qid": q["qid"], "approved": approved})
             if approved:
                 self._submit_final_eval(q["order_id"], q["order"], q["minutes"], charter,
-                                        approved=True)
+                                        approved=True, params=q.get("params"))
             else:
                 self._reject(q["order_id"], "the user did not allow another final evaluation")
 
@@ -1440,6 +1457,8 @@ class Lab:
             if e.seq in verified or st is None or not st.terminal:
                 continue
             kinds = seal.change_kinds(e.payload["files"], ws)
+            if st.order.params.get("remote"):
+                kinds.update(self._remote_seal_check(e.order_id or ""))
             changed = sorted(f for files in kinds.values() for f in files)
             record = {"order_id": e.order_id, "order_status": st.status,
                       "final_evaluation_number": n, "rerun": e.payload["rerun"],
@@ -1461,6 +1480,19 @@ class Lab:
                          "results must say so:\n")
                     + "\n".join(f"{kind}: {f}" for kind, files in kinds.items()
                                 for f in files[:50]))
+
+    def _remote_seal_check(self, oid: str) -> dict[str, list[str]]:
+        """What the remote side of a final evaluation adds to its seal check: sealed files
+        changed on the remote machine, sealed files that came back among the results, and
+        an evaluation that never ran through ``remote_final`` (nothing to vouch for it)."""
+        runs = [e.payload for e in self._events("remote.final") if e.order_id == oid]
+        collected = [p for p in runs if p["stage"] == "collected"]
+        if not collected:
+            return {"remote_unverified": [("the remote run was not collected through "
+                                          "remote_final")]}
+        last = collected[-1]
+        return {"remote_modified": list(last["changed_remote"]),
+                "remote_in_results": list(last["sealed_in_results"])}
 
     def _finish_confirmed(self, seq: int, decision: Decision, charter: Charter) -> bool:
         """Ask once per finishing decision; only an explicit yes (or a timeout default that
@@ -1853,6 +1885,7 @@ class Lab:
             lines += ["## Target venue (public data; `tarlab venue show <name>` for more)",
                       *v.get("lines", []), *(f"- warning: {w}" for w in v.get("warnings", [])),
                       f"- the project's own deadline is {end:%Y-%m-%d %H:%M} UTC"]
+        lines += remote_lab.remote_lines(self)
         reports = self.kernel.project.workspace / "reports"
         files = sorted(p.name for p in reports.iterdir()) if reports.is_dir() else []
         lines += ["## Files", f"workspace: {self.kernel.project.workspace}",

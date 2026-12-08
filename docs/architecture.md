@@ -106,6 +106,14 @@
 - 回退：项目目录是 git 仓库，每张工单开始前自动快照；改动项目外文件前先备份；安装系统包时记录包名和版本。
 - Undermind 工具权限沿用现有 `ToolPolicy`；`launch_deep_search` 作为受预算控制、需单独放行的动作。
 
+### 远程 GPU 机器（`remote`，需求 §15 C10、C11）
+
+- `remote/config.py`：`remote.toml` 里的机器（SSH 别名、工作目录、显卡、价格和币种、`hourly`/`prepaid`、`manual`/`always_on`、关机命令、空闲关机分钟数、时长上限）。不含任何密钥。
+- `remote/transport.py`：所有操作都经同一个命令前缀（`ssh -o BatchMode=yes <别名>`），测试里换成 `bash -c` 跑同一套代码。文件用 tar 流传输；取回时逐个检查成员，只接受所要目录下的普通文件和目录（拒绝绝对路径、`..`、链接、设备）。长命令是 `setsid nohup` 后台任务，记录在远程 `.tarlab/jobs/<id>/`，断线不影响。
+- `remote/server.py`：工单唯一的远程入口，是 MCP 服务 `remote`；每次调用记 `remote.call`。上传只限工作区，取回只限 `results/`（不含 `results/final/`）。最终评估工单只开放 `remote_final` 和任务查询：命令须原样出现在 `protocol.md`；上传封存文件后先核对远程哈希，不符则拒绝（`remote.final` refused）；以一次后台任务运行；收尾时再次核对，只取回 `results/final/<工单>/`，并检查回传是否夹带封存文件（`remote.final` collected）。`_verify_seals` 把这些并入 `eval.verified`（`remote_modified`、`remote_in_results`，未收尾为 `remote_unverified`）。
+- `orchestration/remote_lab.py`：`compute: remote` 的工程师和最终评估工单。没有租用时，先按最坏花费过预算，再记 `remote.held`，通知用户开机（`manual`）。用户答“已开机”且 SSH 探测成功后，记 `compute.lease_started`（provider `remote`，价格为边际单价，包日包周为 0），派出等待的工单。`remote_upkeep` 在到达时长上限、空闲超过阈值（没有远程工单，也没有在跑的后台任务）、或项目结束和暂停时调用 `stop_remote`：先取回 `results/`（不含 `results/final/`），按量计费时执行关机命令，再记 `compute.lease_ended`（小时数和美元）并通知用户。花费经 `compute_spend` 计入项目花费。
+- 局限：恒源云没有管理实例的开放 API，开机只能由用户在控制台操作；平台无法证明远程机器本身可信。
+
 ### 知识库（`memory`）
 
 - 科研记忆（`memory/store.py`，需求 §10）：跨项目的条目，每条一个 JSON 文件，种类有文献、决策、失败、负面结果、基线、配置、审稿、经验。立项时检索并记进账本（`memory.recalled`），派单时附相关条目（`memory.attached`）；结题时主 Agent 起草（`memory.drafted`），用户确认后入库（`memory.accepted`），来源写成工单的账本序号和文件哈希。关键词检索用词重叠（中文按字对），不需要模型和额外依赖；它是模型挑选的候选来源和退路。读不了的条目文件跳过并记 `memory.problems` 通知用户，未知字段忽略且改写时保留。

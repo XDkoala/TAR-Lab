@@ -101,7 +101,7 @@ def _content(data: dict[str, Any]) -> dict[str, Any]:
 SURVEY_ORDER = {"role": "researcher", "goal": "Survey world models.",
                 "deliverables": ["reports/survey.md"], "acceptance": "survey exists",
                 "minutes": 10, "inputs": [], "kind": "work", "task_dir": "", "review": "none",
-                "stage": "survey"}
+                "stage": "survey", "compute": "local"}
 
 
 def test_p0_acceptance_api_model_from_idea_to_first_order(tmp_path: Path,

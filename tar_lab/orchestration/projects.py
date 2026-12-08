@@ -55,6 +55,14 @@ _PROXY_ENV = ("HOME", "PATH", "USER", "LANG", "LC_ALL", "http_proxy", "https_pro
 
 def mcp_hook(ledger: Ledger) -> McpHook:
     def mcp_for(order: WorkOrder) -> dict[str, McpServer]:
+        if order.params.get("remote"):
+            env = {k: v for k, v in os.environ.items()
+                   if k in _PROXY_ENV or k in ("SSH_AUTH_SOCK", "XDG_CONFIG_HOME")}
+            ws = Path(ledger.path).parent / "workspace"
+            final = ("--final",) if order.params.get("final_eval") else ()
+            return {"remote": McpServer(sys.executable, (
+                "-m", "tar_lab.cli", "remote", "serve", "--ledger", str(ledger.path),
+                "--order", order.id, "--workspace", str(ws), *final), env)}
         if order.role not in LITERATURE_ROLES:
             return {}
         env = {k: v for k, v in os.environ.items()
@@ -93,7 +101,18 @@ def open_lab(root: Path, on_attention: Callable[[str, OrderState], None] | None 
         cast(JsonModel, k.executors[second]), k.project.root, machine)
     return Lab(k, agent, default_notifier(), tiers=registry.tiers(k.executors),
                check_requirements=True, dispatcher=dispatcher,
-               venue_brief=venue_brief, venue_facts=venue_facts, memory=Memory())
+               venue_brief=venue_brief, venue_facts=venue_facts, memory=Memory(),
+               remote_hosts=_remote_hosts())
+
+
+def _remote_hosts() -> dict[str, Any]:
+    from tar_lab.remote import config
+
+    try:
+        return dict(config.load())
+    except config.RemoteError as exc:
+        print(f"warning: remote machines unavailable: {exc}", file=sys.stderr)
+        return {}
 
 
 def venue_brief(idea: str, now: datetime) -> str:

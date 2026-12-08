@@ -1,0 +1,343 @@
+"""Remote GPU machines (requirements §15 C10, C11): configuration, the SSH transport (run
+here through ``bash -c`` against a local directory), the ``remote`` MCP server and its
+sealed final evaluation, and the lab's leases: asking the user to start the machine,
+dispatching held orders, counting the hours and stopping it when idle."""
+
+import json
+import shutil
+import subprocess
+import time
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tar_lab.core import seal
+from tar_lab.core.compute import LEASE_ENDED, LEASE_STARTED
+from tar_lab.core.ledger import Ledger
+from tar_lab.core.workorder import Limits, WorkOrder, WorkResult
+from tar_lab.orchestration import projects
+from tar_lab.orchestration.remote_lab import DECLINED, STARTED
+from tar_lab.remote import config
+from tar_lab.remote.config import Host, RemoteError
+from tar_lab.remote.server import RemoteServer, pull_allowed
+from tar_lab.remote.transport import Transport
+from tests.orchestration.test_lab import Clock, FakeModel, approve_topic, decision, make_lab
+
+CONFIG = """
+[exchange_rates]
+CNY = 0.14
+
+[hosts.hy4090]
+ssh = "hy-4090"
+workdir = "/hy-tmp/tarlab"
+gpu = "RTX 4090"
+provider = "gpushare"
+price = { per_hour = 2.0, currency = "CNY" }
+idle_minutes = 15
+max_hours = 6
+"""
+
+
+def host(tmp_path: Path, **kw: Any) -> Host:
+    remote = tmp_path / "remote"
+    return Host("hy", "hy-4090", str(remote), "RTX 4090", "gpushare", kw.pop("usd", 0.3),
+                "2 CNY/h", shutdown_command=f"touch {tmp_path}/SHUTDOWN", **kw)
+
+
+def local(h: Host) -> Transport:
+    return Transport(h, prefix=("bash", "-c"))
+
+
+def test_config_converts_prices_and_names_every_problem(tmp_path: Path) -> None:
+    path = tmp_path / "remote.toml"
+    path.write_text(CONFIG)
+    [h] = config.load(path).values()
+    assert h.ssh == "hy-4090" and h.usd_per_hour == pytest.approx(0.28)
+    assert h.price_note == "2 CNY/h" and h.marginal_usd_per_hour == pytest.approx(0.28)
+    assert h.billing == "hourly" and h.start == "manual" and h.max_hours == 6
+    path.write_text('[hosts.a]\nssh = "x"\nworkdir = "/"\n[hosts.b]\nworkdir = "/w"\n'
+                    '[hosts.c]\nssh = "x"\nworkdir = "/w"\nprice = { per_hour = 1, '
+                    'currency = "EUR" }\n')
+    with pytest.raises(RemoteError) as err:
+        config.load(path)
+    assert "[hosts.a]" in str(err.value) and "[hosts.b]" in str(err.value)
+    assert "EUR" in str(err.value)
+    assert config.load(tmp_path / "missing.toml") == {}
+    prepaid = Host("p", "x", "/w", usd_per_hour=1.0, billing="prepaid")
+    assert prepaid.marginal_usd_per_hour == 0.0
+
+
+def test_transport_runs_jobs_moves_files_and_refuses_what_escapes(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    (ws / "code").mkdir(parents=True)
+    (ws / "code/train.py").write_text("print('ok')")
+    t = local(host(tmp_path))
+    assert t.push(ws, ["code"]) > 0
+    done = t.run("python3 code/train.py && mkdir -p results/o1 results/final/o1 && "
+                 "echo 0.7 > results/o1/score.txt && echo x > results/final/o1/f.txt", 60)
+    assert done.ok and done.stdout == "ok\n"
+    job = t.start_job("sleep 0.5; echo trained; exit 3")
+    deadline = time.time() + 10
+    while t.job(job)["state"] == "running" and time.time() < deadline:
+        time.sleep(0.2)
+    state = t.job(job)
+    assert state["state"] == "finished" and state["exit_code"] == 3
+    assert "trained" in str(state["log_tail"]) and job in t.jobs()
+    back = tmp_path / "back"
+    assert t.pull("results", back, exclude=("results/final",)) == ["results/o1/score.txt"]
+    assert not (back / "results/final").exists()
+    digest = t.hashes(["code/train.py", "nope.py"])
+    assert len(digest["code/train.py"] or "") == 64 and digest["nope.py"] is None
+    (tmp_path / "remote/results/evil").symlink_to("/etc/passwd")
+    with pytest.raises(RemoteError, match="link"):
+        t.pull("results", back)
+    for bad in ("/etc", "../x", ""):
+        with pytest.raises(RemoteError):
+            t.pull(bad, back)
+    with pytest.raises(RemoteError):
+        t.job("../../etc")
+    long = t.start_job("sleep 30")
+    t.kill(long)
+    time.sleep(0.5)
+    assert t.job(long)["state"] == "stopped"
+
+
+def test_unreachable_machine_is_an_error(tmp_path: Path) -> None:
+    t = Transport(host(tmp_path), prefix=("bash", "-c", "echo 'connection refused' >&2; exit 255",
+                                          "x"))
+    with pytest.raises(RemoteError, match="connection refused"):
+        t.probe()
+
+
+# ---- the MCP server -----------------------------------------------------------------------
+
+def _server(tmp_path: Path, *, final: bool = False) -> tuple[RemoteServer, Ledger, Path]:
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    return RemoteServer(ledger, "o1-engineer", ws, final=final,
+                        transport=local(host(tmp_path))), ledger, ws
+
+
+def _result(r: Any) -> Any:
+    text = r.content[0].text
+    return text if r.is_error else json.loads(text)
+
+
+def test_server_tools_are_ledgered_and_keep_to_the_workspace(tmp_path: Path) -> None:
+    server, ledger, ws = _server(tmp_path)
+    (ws / "train.py").write_text("print(1)")
+    assert _result(server.call("remote_push", {"paths": ["train.py"]}))["bytes"] > 0
+    assert server.call("remote_push", {"paths": ["../outside"]}).is_error
+    out = _result(server.call("remote_run", {"command": "python3 train.py; mkdir -p results/r;"
+                                                        " echo 1 > results/r/a.txt"}))
+    assert out["exit_code"] == 0 and out["stdout"] == "1\n"
+    assert _result(server.call("remote_pull", {"path": "results/r"}))["pulled"] == [
+        "results/r/a.txt"]
+    assert (ws / "results/r/a.txt").read_text() == "1\n"
+    assert server.call("remote_pull", {"path": "results/final/x"}).is_error
+    assert server.call("remote_final", {"action": "start"}).is_error  # not a final order
+    calls = [e.payload for e in ledger.events() if e.kind == "remote.call"]
+    assert [c["tool"] for c in calls] == ["remote_push", "remote_push", "remote_run",
+                                          "remote_pull", "remote_pull", "remote_final"]
+    assert [c["is_error"] for c in calls] == [False, True, False, False, True, True]
+    assert pull_allowed("results/a") and not pull_allowed("results/final/a")
+    assert not pull_allowed("code") and not pull_allowed("results/../code")
+
+
+def _sealed(ws: Path, ledger: Ledger) -> None:
+    (ws / seal.FINAL_DIR).mkdir(parents=True)
+    (ws / seal.PROTOCOL).write_text("Run `python3 eval/final/run.py` once.\n")
+    (ws / f"{seal.FINAL_DIR}/run.py").write_text(
+        "import os\nos.makedirs('results/final/o1-engineer', exist_ok=True)\n"
+        "open('results/final/o1-engineer/score.json', 'w').write('{\"score\": 0.5}')\n")
+    (ws / seal.FROZEN).write_text("model.pt\n")
+    (ws / "model.pt").write_text("weights")
+    ledger.append("eval.sealed", "o1-engineer", {"files": seal.fingerprint(ws), "rerun": False})
+
+
+def _wait(server: RemoteServer, job: str) -> None:
+    deadline = time.time() + 15
+    while _result(server.call("remote_job", {"job_id": job}))["state"] == "running":
+        assert time.time() < deadline
+        time.sleep(0.2)
+
+
+def test_remote_final_runs_the_protocol_once_against_the_seal(tmp_path: Path) -> None:
+    server, ledger, ws = _server(tmp_path, final=True)
+    _sealed(ws, ledger)
+    assert server.call("remote_run", {"command": "true"}).is_error  # only remote_final
+    assert server.call("remote_final", {"action": "start", "command": "rm -rf /"}).is_error
+    started = _result(server.call("remote_final", {"action": "start",
+                                                   "command": "python3 eval/final/run.py"}))
+    assert started["verified_sealed_files"] == 4
+    assert server.call("remote_final", {"action": "start",
+                                        "command": "python3 eval/final/run.py"}).is_error
+    _wait(server, started["job_id"])
+    collected = _result(server.call("remote_final", {"action": "collect"}))
+    assert collected["exit_code"] == 0 and collected["sealed_files_changed_on_the_remote"] == []
+    assert json.loads((ws / "results/final/o1-engineer/score.json").read_text())["score"] == 0.5
+    stages = [e.payload["stage"] for e in ledger.events() if e.kind == "remote.final"]
+    assert stages == ["started", "collected"]
+
+
+def test_remote_final_catches_remote_changes_and_smuggled_sealed_files(tmp_path: Path) -> None:
+    server, ledger, ws = _server(tmp_path, final=True)
+    _sealed(ws, ledger)
+    (ws / seal.PROTOCOL).write_text(
+        "Run `echo tuned > model.pt; mkdir -p results/final/o1-engineer/eval/final; "
+        "cp eval/final/run.py results/final/o1-engineer/eval/final/run.py`.\n")
+    ledger.append("eval.sealed", "o1-engineer", {"files": seal.fingerprint(ws), "rerun": False})
+    cmd = ("echo tuned > model.pt; mkdir -p results/final/o1-engineer/eval/final; "
+           "cp eval/final/run.py results/final/o1-engineer/eval/final/run.py")
+    job = _result(server.call("remote_final", {"action": "start", "command": cmd}))["job_id"]
+    _wait(server, job)
+    collected = _result(server.call("remote_final", {"action": "collect"}))
+    assert collected["sealed_files_changed_on_the_remote"] == ["model.pt"]
+    [record] = [e.payload for e in ledger.events()
+                if e.kind == "remote.final" and e.payload["stage"] == "collected"]
+    assert record["changed_remote"] == ["model.pt"]
+    assert (ws / "model.pt").read_text() == "weights"  # the local copy is untouched
+
+
+def test_upload_that_does_not_match_the_seal_is_refused(tmp_path: Path) -> None:
+    server, ledger, ws = _server(tmp_path, final=True)
+    _sealed(ws, ledger)
+    (ws / "model.pt").write_text("changed after sealing")
+    r = server.call("remote_final", {"action": "start", "command": "python3 eval/final/run.py"})
+    assert r.is_error and "model.pt" in _result(r)
+    assert [e.payload["stage"] for e in ledger.events() if e.kind == "remote.final"] == [
+        "refused"]
+
+
+def test_remote_orders_get_the_remote_server_only(tmp_path: Path) -> None:
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    hook = projects.mcp_hook(ledger)
+    order = WorkOrder("o1", "engineer", "fake", "g", (), "a", Limits(60),
+                      params={"remote": "hy", "final_eval": True})
+    servers = hook(order)
+    assert list(servers) == ["remote"] and "--final" in servers["remote"].args
+    assert "SSH_AUTH_SOCK" not in servers["remote"].env or servers["remote"].env.get(
+        "SSH_AUTH_SOCK")
+    assert hook(WorkOrder("o2", "engineer", "fake", "g", (), "a", Limits(60))) == {}
+
+
+# ---- the lab's leases ---------------------------------------------------------------------
+
+def remote_order(**kw: Any) -> dict[str, Any]:
+    return {"role": "engineer", "goal": "train on the 4090", "deliverables": ["results/run"],
+            "acceptance": "runs", "minutes": 30, "inputs": [], "stage": "experiment",
+            "compute": "remote", **kw}
+
+
+def _lab(tmp_path: Path, model: FakeModel, results: list[WorkResult], clock: Clock,
+         **kw: Any) -> Any:
+    h = host(tmp_path, **kw)
+    lab, sent = make_lab(tmp_path, model, results, clock=clock,
+                         remote_hosts={"hy": h}, remote_transport=local)
+    approve_topic(lab)
+    return lab, sent, h
+
+
+def test_remote_order_waits_for_the_user_then_runs_and_the_machine_is_stopped_when_idle(
+        tmp_path: Path) -> None:
+    clock = Clock()
+    model = FakeModel([decision([remote_order()]), decision(), decision(), decision()])
+    lab, sent, _h = _lab(tmp_path, model, [WorkResult("done", "trained")], clock)
+    lab.step()
+    assert lab.ledger.orders() == {}  # held until the machine runs
+    [q] = [q for q in lab.questions().values() if q.payload.get("purpose") == "remote_start"]
+    assert "控制台开机" in q.payload["text"] and "$2.40" in q.payload["text"]  # 8 h cap
+    assert any("开机" in s for s in sent)
+    lab.reply(q.payload["qid"], STARTED)
+    lab.step()
+    [started] = lab._events(LEASE_STARTED)
+    assert started.payload["lease"]["meta"]["host"] == "hy"
+    [st] = lab.ledger.orders().values()
+    assert st.order.params["remote"] == "hy"
+    assert "RUNNING" in lab.context(lab.charter())
+    clock.offset = timedelta(minutes=10)
+    assert lab.spend().compute_usd == pytest.approx(0.05, abs=0.01)
+    (tmp_path / "remote/results/run").mkdir(parents=True)
+    (tmp_path / "remote/results/run/metrics.json").write_text("{}")
+    lab.step()
+    lab.step()
+    assert not lab._events(LEASE_ENDED)  # idle for under 20 minutes after the order ended
+    clock.offset = timedelta(minutes=40)
+    lab.step()
+    [ended] = lab._events(LEASE_ENDED)
+    assert ended.payload["reason"].startswith("idle") and ended.payload["stop"] == "stopped"
+    assert ended.payload["usd"] == pytest.approx(0.2, abs=0.02)
+    assert (tmp_path / "SHUTDOWN").exists()
+    assert (lab.kernel.project.workspace / "results/run/metrics.json").exists()
+
+
+def test_declining_or_a_budget_too_small_rejects_the_order(tmp_path: Path) -> None:
+    clock = Clock()
+    model = FakeModel([decision([remote_order()]), decision(), decision()])
+    lab, _, _ = _lab(tmp_path, model, [], clock)
+    lab.step()
+    [q] = lab.questions().values()
+    lab.reply(q.payload["qid"], DECLINED)
+    lab.step()
+    [rejected] = lab._events("lab.order_rejected")
+    assert "did not start" in rejected.payload["reason"]
+    assert not lab._events(LEASE_STARTED)
+    lab2, _, _ = _lab(tmp_path / "b", FakeModel([decision([remote_order()]), decision()]), [],
+                      Clock(), usd=100.0)
+    lab2.step()
+    [r] = lab2._events("lab.order_rejected")
+    assert "more than" in r.payload["reason"] and not lab2.questions()
+
+
+def test_unreachable_machine_asks_again_and_the_time_cap_stops_it(tmp_path: Path) -> None:
+    clock = Clock()
+    model = FakeModel([decision([remote_order()]), decision(), decision(), decision()])
+    calls = {"n": 0}
+
+    def flaky(h: Host) -> Transport:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return Transport(h, prefix=("bash", "-c", "echo 'no route' >&2; exit 255", "x"))
+        return local(h)
+
+    h = host(tmp_path, max_hours=2)
+    lab, _ = make_lab(tmp_path, model, [WorkResult("done", "trained")], clock=clock,
+                      remote_hosts={"hy": h}, remote_transport=flaky)
+    approve_topic(lab)
+    lab.step()
+    lab.reply("remote-start-1", STARTED)
+    lab.step()
+    assert "no route" in lab.questions()["remote-start-2"].payload["text"]
+    lab.reply("remote-start-2", STARTED)
+    lab.step()
+    assert lab._events(LEASE_STARTED)
+    clock.offset = timedelta(hours=3)
+    lab.step()
+    [ended] = lab._events(LEASE_ENDED)
+    assert "cap" in ended.payload["reason"] and ended.payload["hours"] == 2
+
+
+def test_remote_final_eval_without_collect_is_reported_unverified(tmp_path: Path) -> None:
+    clock = Clock()
+    model = FakeModel([decision(), decision(), decision()])
+    lab, _, _h = _lab(tmp_path, model, [WorkResult("done", "evaluated")], clock)
+    ws = lab.kernel.project.workspace
+    _sealed(ws, Ledger(tmp_path / "unused.sqlite"))
+    lab.ledger.append("eval.sealed", "o9-engineer", {"files": seal.fingerprint(ws),
+                                                     "rerun": False})
+    lab.kernel.submit(WorkOrder("o9-engineer", "engineer", "fake", "final", (), "a",
+                                Limits(60), params={"final_eval": True, "remote": "hy"}))
+    lab.kernel.run_order("o9-engineer")
+    lab._verify_seals(lab.charter())
+    [v] = lab._events("eval.verified")
+    assert v.payload["remote_unverified"] and v.payload["changed"]
+
+
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs ssh")
+def test_default_transport_uses_ssh_in_batch_mode(tmp_path: Path) -> None:
+    t = Transport(host(tmp_path))
+    assert t.prefix[0] == "ssh" and "BatchMode=yes" in t.prefix and t.prefix[-1] == "hy-4090"
+    assert subprocess.run(["ssh", "-V"], capture_output=True, check=False).returncode == 0

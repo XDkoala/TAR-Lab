@@ -41,6 +41,7 @@ ORDER_SCHEMA = _obj({
     "task_dir": _STR,
     "review": {"type": "string", "enum": ["none", *REVIEW_KINDS]},
     "stage": {"type": "string", "enum": list(STAGES)},
+    "compute": {"type": "string", "enum": ["local", "remote"]},
 })
 # Approvals carry the decision material the user needs (requirements §6); plain questions
 # leave those fields empty.
@@ -177,6 +178,13 @@ Rules:
   order whose task is incomplete. Engine runs execute on this machine like other orders
   (GPU included, one GPU order at a time); the engine scores on its own evaluator, so the result is a candidate for the final evaluation, not a
   final number. Leave `task_dir` empty for other kinds.
+- Remote GPU machine (listed under "## Remote GPU machines" when one is configured): set
+  `compute` to "remote" on an engineer "work" or "final_eval" order whose runs need more GPU
+  than this machine has; everything else takes "local". The platform asks the user to start
+  the machine if it is off (the order waits for that), counts its hours as spend and stops
+  it when idle, so batch the remote work into few orders and say in each how long the runs
+  take. The order works on the machine through the `remote` tools and must pull its results
+  back before finishing.
 - Sealed final evaluation: the plan fixes, before development starts, a held-out split or
   seeds and a protocol that development never touches. When the candidate methods are
   frozen, an engineer writes `eval/final/protocol.md`, the script and `eval/final/frozen.txt`

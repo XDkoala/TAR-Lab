@@ -54,6 +54,15 @@ _TOOL_NOTES = {
                   "source; do not conclude it is unavailable without trying it. If it reports "
                   "a quota, rate limit or outage, switch to the `literature` server and say so "
                   "in your report."),
+    "remote": ("The `remote` MCP server reaches this project's remote GPU machine over SSH: "
+               "`remote_status` (call first), `remote_push` (workspace paths up), `remote_run` "
+               "(short commands), `remote_job_start` / `remote_job` / `remote_job_kill` "
+               "(training and evaluation as background jobs that survive dropped "
+               "connections), `remote_pull` (bring `results/...` back). Run everything that "
+               "needs the GPU there, not here; pull every result you report before finishing, "
+               "since the machine is stopped when idle and its disk may be wiped. In the "
+               "sealed final evaluation use `remote_final` (start with the protocol's command, "
+               "poll the job, then collect); nothing else is allowed then."),
     "literature": ("The `literature` MCP server searches OpenAlex, Semantic Scholar and arXiv "
                    "(`search_papers`, `get_paper`, `find_citations`); results include DOIs, "
                    "arXiv ids and open-access PDF links you can download. Use it when "
