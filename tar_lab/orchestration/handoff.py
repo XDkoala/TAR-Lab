@@ -26,8 +26,10 @@ FAILED = ("failed", "needs_help", "limit_exceeded", "crashed")
 DECISIONS = ("user.override", "project.charter_changed")
 
 
-def _project(root: Path, entries: Sequence[Entry]) -> dict[str, Any]:
+def _project(root: Path, entries: Sequence[Entry], user: str) -> dict[str, Any] | None:
     info = lineage.describe(root)
+    if info["owner"] and info["owner"] != user:
+        return None
     ledger = Ledger(Project(root).ledger_path)
     try:
         events, orders = ledger.events(), ledger.orders()
@@ -45,19 +47,23 @@ def _project(root: Path, entries: Sequence[Entry]) -> dict[str, Any]:
                "goal": st.order.goal[:200],
                "summary": st.result.summary[:300] if st.result else ""}
               for oid, st in orders.items() if st.status in FAILED and oid not in cited]
+    recorded = {seq for entry in here for source in entry.sources
+                for seq in source.get("event_seqs", [])}
     since = drafted[-1].seq if drafted else 0
-    decisions = [{"seq": e.seq, "kind": e.kind, "ts": e.ts.isoformat(timespec="seconds"),
+    decisions: list[dict[str, Any]] = [{"seq": e.seq, "kind": e.kind, "ts": e.ts.isoformat(timespec="seconds"),
                   "what": str(e.payload.get("reason") or e.payload.get("summary")
-                              or e.payload.get("point") or "")[:300]}
-                 for e in events if e.kind in DECISIONS and e.seq > since]
+                              or e.payload.get("changes") or e.payload.get("point") or "")[:300]}
+                 for e in events if e.kind in DECISIONS and e.seq not in recorded
+                 and e.payload.get("by") != "main_agent"]
     return {**info, "entries": len(here), "never_drafted": not drafted and not here,
             "pending_drafts": pending, "failed_unrecorded": failed,
-            "decisions_since_drafting": decisions}
+            "decisions_unrecorded": decisions,
+            "decisions_since_drafting": [d for d in decisions if d["seq"] > since]}
 
 
 def open_items(project: dict[str, Any]) -> bool:
     return bool(project["pending_drafts"] or project["failed_unrecorded"]
-                or project["decisions_since_drafting"]
+                or project["decisions_unrecorded"]
                 or (project["never_drafted"] and project["status"] != "intake"))
 
 
@@ -65,13 +71,15 @@ def check(paths: Sequence[Path], memory: Memory) -> dict[str, Any]:
     """What ``memory.user`` should settle before leaving, for the projects in ``paths``
     (projects, or directories of projects; empty for the memory only)."""
     entries = memory.entries()
-    found = [_project(root, entries) for root in lineage.find(paths)] if paths else []
+    roots = lineage.find(paths) if paths else []
+    found = [p for root in roots if (p := _project(root, entries, memory.user))]
     mine = [e for e in entries if e.scope == "group" and e.author == memory.user]
     return {
         "user": memory.user, "group": str(memory.group) if memory.group else "",
         "projects": found,
-        "private": ([{"id": e.id, "kind": e.kind, "title": e.title, "status": e.status}
-                     for e in entries if e.scope == "private"] if memory.group else []),
+        "private": [{"id": e.id, "kind": e.kind, "title": e.title, "status": e.status}
+                    for e in entries if memory.group and e.scope == "private"
+                    and (memory.root / f"{e.id}.json").is_file()],
         "held": [{"id": e.id, "title": e.title,
                   "sources": [str(e.sources[i].get("file") or e.sources[i].get("snapshot"))
                               for i in memory.held(e)]}

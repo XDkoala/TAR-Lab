@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly TAR-Lab group memory maintenance
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

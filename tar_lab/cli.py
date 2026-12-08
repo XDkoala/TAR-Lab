@@ -479,11 +479,17 @@ def build_parser() -> argparse.ArgumentParser:
     new.add_argument("--parent", action="append", default=[], type=Path,
                      help="an earlier project this one continues: its reports, code and "
                           "small results are inherited read-only (repeatable)")
+    revise = groups.add_parser("revise", help="open a review round in a finished project")
+    revise.add_argument("project", type=Path)
+    revise.add_argument("reviews", type=Path, help="review letter (UTF-8 text)")
+    revise.add_argument("--hours", type=float, required=True, help="time for this round")
+    revise.add_argument("--extra-budget", type=float, default=0, help="additional USD")
     rep = groups.add_parser("repro", help="a reproducibility package: the workspace with "
                                           "hashes, the sealed evaluation's record, and a "
                                           "rerun that compares the final numbers"
                             ).add_subparsers(dest="command", required=True)
     rep_pack = rep.add_parser("pack", help="write the package for a project")
+    rep_pack.add_argument("--portable", action="store_true", help="require reproducibility recipe, lock and data provenance")
     rep_pack.add_argument("project", type=Path)
     rep_pack.add_argument("out", type=Path, help="a new directory outside the project")
     rep_pack.add_argument("--max-file-mb", type=float, default=100,
@@ -494,7 +500,8 @@ def build_parser() -> argparse.ArgumentParser:
                                              "copy and compare results/final")
     rep_rerun.add_argument("pack", type=Path)
     rep_rerun.add_argument("workdir", type=Path, help="a new directory to run in")
-    rep_rerun.add_argument("--command", required=True,
+    rep_rerun.add_argument("--data-dir", type=Path, help="directory of separately restored datasets")
+    rep_rerun.add_argument("--command",
                            help="the command, copied from eval/final/protocol.md")
     rep_rerun.add_argument("--rtol", type=float, default=1e-6)
     rep_rerun.add_argument("--timeout", type=float, help="seconds")
@@ -512,7 +519,9 @@ def build_parser() -> argparse.ArgumentParser:
                                             "the given directories and their ancestors")
     lin.add_argument("paths", type=Path, nargs="+",
                      help="projects, or directories that hold projects")
-    lin.add_argument("--json", action="store_true")
+    formats = lin.add_mutually_exclusive_group()
+    formats.add_argument("--json", action="store_true")
+    formats.add_argument("--svg", type=Path, metavar="FILE", help="render the graph with Graphviz")
     sub = groups.add_parser("submit", help="hand in your own document for an approval point "
                                            "(a reviewer checks it before the gated work)")
     sub.add_argument("project", type=Path)
@@ -549,8 +558,10 @@ def build_parser() -> argparse.ArgumentParser:
                              help="replace it with FILE's text ('-' reads stdin)")
     mem_profile.add_argument("--group", action="store_true", dest="for_group",
                              help="the research group's profile instead of your own")
-    mem.add_parser("share", help="move one of your entries into the group's memory "
-                                 "(TARLAB_GROUP_MEMORY_DIR)").add_argument("id")
+    share = mem.add_parser("share", help="move one of your entries into the group's memory "
+                                 "(TARLAB_GROUP_MEMORY_DIR)")
+    share.add_argument("id")
+    share.add_argument("--public", action="store_true", help="place in the public directory")
     mem.add_parser("unshare", help="take an entry you shared back into your own memory"
                    ).add_argument("id")
     mem_onboard = mem.add_parser("onboard", help="a briefing for someone starting on a "
@@ -579,6 +590,10 @@ def build_parser() -> argparse.ArgumentParser:
     mem.add_parser("delete", help="delete an entry").add_argument("id")
     mem.add_parser("export", help="all entries as JSON lines").add_argument(
         "file", type=Path, nargs="?")
+    maintain = mem.add_parser("maintain", help="exchange shared entries and optionally review duplicates")
+    maintain.add_argument("--exchange", type=Path, help="directory for offline group exchange")
+    maintain.add_argument("--tidy", action="store_true", help="draft merges and report conflicts")
+    maintain.add_argument("--lang", default="Chinese")
     mem_absorb = mem.add_parser("absorb", help="bring in the entries of another memory: its "
                                                "directory, or a file written by `export`")
     mem_absorb.add_argument("source", type=Path)
@@ -598,7 +613,9 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "accept":
             cmd.add_argument("--title")
             cmd.add_argument("--text")
-            cmd.add_argument("--share", action="store_true",
+            visibility = cmd.add_mutually_exclusive_group()
+            visibility.add_argument("--public", action="store_true", help="confirm into the public directory")
+            visibility.add_argument("--share", action="store_true",
                              help="store it in the group's memory instead of your own")
             cmd.add_argument("--keep-old", action="store_true",
                              help="store a project's draft without marking the entry it "
@@ -615,7 +632,7 @@ def build_parser() -> argparse.ArgumentParser:
                                            "(offline), refs and novelty (literature services), "
                                            "rigor and memory (main-agent model)")
     ev_trust.add_argument("--only", action="append",
-                          choices=["seal", "refs", "novelty", "rigor", "memory"])
+                          choices=["seal", "refs", "novelty", "rigor", "rigor-reviews", "memory", "memory-synthetic"])
     ev_trust.add_argument("--out", type=Path, help="write the full results as JSON")
     ev_review = ev.add_parser("review", help="compare the model's paper reviews with a "
                                              "venue's human reviewers (public OpenReview "
@@ -1050,12 +1067,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print("Sent.")
         return 0
+    if args.group == "revise":
+        try:
+            _print_json(projects.revise(args.project, args.reviews, args.hours, args.extra_budget))
+        except (OSError, ValueError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        return 0
     if args.group == "repro":
         from .orchestration import repro
 
         try:
             if args.command == "pack":
-                packed = repro.pack(args.project, args.out, max_file_mb=args.max_file_mb)
+                packed = repro.pack(args.project, args.out, max_file_mb=args.max_file_mb, portable=args.portable)
                 print(f"Packed {len(packed['files'])} files into {args.out} "
                       f"({len(packed['left_out'])} left out, listed in REPRODUCE.md).")
                 if not packed["sealed_final_evaluations"]:
@@ -1070,7 +1094,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                       + ("all match." if verified["ok"] else "the package does NOT match."))
                 return 0 if verified["ok"] else 1
             redone = repro.rerun(args.pack, args.workdir, args.command, rtol=args.rtol,
-                                 timeout=args.timeout)
+                                 timeout=args.timeout, data_dir=args.data_dir)
         except ValueError as exc:
             print(exc, file=sys.stderr)
             return 1
@@ -1109,7 +1133,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError as exc:
             print(exc, file=sys.stderr)
             return 1
-        if args.json:
+        if args.svg:
+            args.svg.write_bytes(lineage.svg(nodes))
+        elif args.json:
             _print_json(nodes)
         else:
             print(lineage.render(nodes))
@@ -1152,7 +1178,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _memory_command(args: argparse.Namespace) -> int:
     from .memory.store import Memory
 
-    memory = Memory()
+    memory = Memory.configured()
     try:
         if args.command == "list":
             entries = memory.entries(merged=args.all)
@@ -1199,6 +1225,15 @@ def _memory_command(args: argparse.Namespace) -> int:
             if out["conflicts"]:
                 print("Contradictions are yours to settle: `tarlab memory retire <id> --reason "
                       "...` marks the one that no longer holds.")
+        elif args.command == "maintain":
+            from .memory.maintenance import exchange
+            if not args.exchange and not args.tidy:
+                raise ValueError("select --exchange or --tidy")
+            report = exchange(memory, args.exchange) if args.exchange else {}
+            pending_merge = any(d["state"] == "pending" for d in memory.merge_drafts())
+            if args.tidy and not pending_merge and len(memory.entries(stale=False)) >= 2:
+                report["review"] = projects.tidy_memory(args.lang, memory)
+            _print_json(report)
         elif args.command == "absorb":
             absorbed = memory.absorb(args.source, "group" if args.share else "private")
             print(f"{len(absorbed['added'])} entries added, {len(absorbed['same'])} already here, "
@@ -1212,7 +1247,7 @@ def _memory_command(args: argparse.Namespace) -> int:
                 print("`tarlab memory tidy` looks for duplicates and contradictions among "
                       "the entries.")
         elif args.command == "share":
-            print(f"Now in the group's memory ({memory.group}):\n{memory.share(args.id).line()}")
+            print(memory.share(args.id, "public" if args.public else "group").line())
         elif args.command == "unshare":
             print(f"Back in your own memory ({memory.root}):\n{memory.unshare(args.id).line()}")
         elif args.command == "onboard":
@@ -1224,7 +1259,7 @@ def _memory_command(args: argparse.Namespace) -> int:
                 print(out["text"])
             cost = f"${out['usd']:.2f}" if out["usd"] is not None else "unpriced"
             print(f"{len(out['entries'])} entries used, {out['dropped']} statements dropped for "
-                  f"naming no entry ({out['model']}, {cost}).", file=sys.stderr)
+                  f"missing source support ({out['model']}, {cost}).", file=sys.stderr)
             if out["error"]:
                 print(f"warning: the model failed, entries listed as they are ({out['error']})",
                       file=sys.stderr)
@@ -1291,10 +1326,10 @@ def _memory_command(args: argparse.Namespace) -> int:
             print(f"{len(drafts)} drafts; review them with `tarlab memory drafts "
                   f"{args.project}`.")
         elif args.command == "accept":
-            scope = "group" if args.share else "private"
+            scope = "public" if args.public else "group" if args.share else "private"
             if args.draft_id is None and args.target.startswith("t"):
                 entry_id = memory.accept_merge(args.target, title=args.title, text=args.text)
-                args.share = memory.get(entry_id).scope == "group"
+                scope = memory.get(entry_id).scope
             elif args.draft_id is None:
                 entry_id = memory.accept_import(args.target, scope=scope, title=args.title,
                                                 text=args.text)
@@ -1303,7 +1338,7 @@ def _memory_command(args: argparse.Namespace) -> int:
                     Path(args.target), args.draft_id, scope=scope, title=args.title,
                     text=args.text, overturns="" if args.keep_old else None)["entry_id"]
             print(f"Added to {memory.profile_path}." if entry_id == "profile"
-                  else f"Stored as {entry_id} in {memory.group if args.share else memory.root}.")
+                  else f"Stored as {entry_id} in {memory.directory(scope)}.")
         else:
             if args.draft_id is None and args.target.startswith("t"):
                 memory.reject_merge(args.target)
@@ -1348,14 +1383,14 @@ def _handoff(args: argparse.Namespace, memory: Any) -> None:
         for o in p["failed_unrecorded"]:
             print(f"  {o['status']} order no entry records: {o['order']} ({o['role']}) "
                   f"{o['summary'] or o['goal']}")
-        for d in p["decisions_since_drafting"]:
-            print(f"  your decision since the last drafting: #{d['seq']} {d['kind']} {d['what']}")
+        for d in p["decisions_unrecorded"]:
+            print(f"  decision without a memory entry: event:{d['seq']} {d['kind']} {d['what']}")
         for d in p.get("new_drafts", []):
             print(f"  new draft: {d}")
         if p.get("draft_error"):
             print(f"  drafting failed: {p['draft_error']}")
     if report["private"]:
-        print(f"\n{len(report['private'])} entries only you can see (they leave with you); "
+        print(f"\n{len(report['private'])} personal entries outside the shared library; "
               "share the ones the group should keep with `tarlab memory share <id>`:")
         for e in report["private"]:
             print(f"  [{e['id']}] {e['kind']}{' (stale)' if e['status'] == 'stale' else ''}: "
@@ -1437,7 +1472,13 @@ def _eval_review(args: argparse.Namespace) -> int:
     except DataUnavailable as exc:
         print(f"No usable review data: {exc}", file=sys.stderr)
         return 1
+    if args.n < 2:
+        print("request at least two papers for the balanced sample", file=sys.stderr)
+        return 1
     chosen = review.sample(papers, args.n, args.seed)
+    if len(chosen) != args.n:
+        print("the venue has too few eligible papers for this sample", file=sys.stderr)
+        return 1
     label = f"{entry.name} {source['year']}"
     if args.papers is None:
         print(f"{len(chosen)} papers sampled from {label} (seed {args.seed}). Put each one's "
@@ -1445,7 +1486,17 @@ def _eval_review(args: argparse.Namespace) -> int:
         for p in chosen:
             print(f"{p.id}\t{p.outcome}\thttps://openreview.net/pdf?id={p.id}\t{p.title[:80]}")
         return 0
-    summary = calibration.summarize(papers)
+    missing = [p.id for p in chosen if not review.paper_text(p.id, args.papers)]
+    if not chosen or missing:
+        print(f"Review inputs incomplete: {len(missing)} missing or unreadable: "
+              + ", ".join(missing), file=sys.stderr)
+        return 1
+    held_out = {p.id for p in chosen}
+    calibration_set = [p for p in papers if p.id not in held_out]
+    if not calibration_set:
+        print("no independent papers left for score calibration", file=sys.stderr)
+        return 1
+    summary = calibration.summarize(calibration_set)
     executors = _executors()
     model = cast(review.JsonModel, executors[_main_executor(executors)])
     with tempfile.TemporaryDirectory() as tmp:
@@ -1459,7 +1510,9 @@ def _eval_review(args: argparse.Namespace) -> int:
     print("Accepted papers' public PDFs are camera-ready versions, revised after the reviews; "
           "read these numbers as an upper bound on a small sample.")
     if args.out:
-        args.out.write_text(json.dumps({**score.to_dict(), "source": source},
+        args.out.write_text(json.dumps({**score.to_dict(), "source": source, "seed": args.seed,
+                                        "model": getattr(model, "model", ""), "sample_size": len(chosen),
+                                        "calibration_size": len(calibration_set)},
                                        ensure_ascii=False, indent=2), encoding="utf-8")
     return 0
 
@@ -1481,9 +1534,11 @@ def _eval_command(args: argparse.Namespace) -> int:
         else:
             executors = _executors()
             model = cast(trust.JsonModel, executors[_main_executor(executors)])
-            run = trust.run_rigor if suite == "rigor" else trust.run_memory
             with tempfile.TemporaryDirectory() as tmp:
-                score = run(model, Path(tmp))
+                if suite.startswith("rigor"):
+                    score = trust.run_rigor(model, Path(tmp), reviews=suite == "rigor-reviews")
+                else:
+                    score = trust.run_memory(model, Path(tmp), field_cases=suite == "memory")
         print(score.line())
         scores.append(score.to_dict())
     if args.out:

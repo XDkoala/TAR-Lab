@@ -1,0 +1,15 @@
+# Example for a shared server. Member names are OS logins or authenticated service identities.
+public = "/srv/tarlab/public"
+
+[groups]
+lab = "/srv/tarlab/groups/lab"
+
+[members.student]
+role = "student"
+group = "lab"
+private = "/srv/tarlab/users/student"
+
+[members.supervisor]
+role = "mentor"
+group = "lab"
+private = "/srv/tarlab/users/supervisor"

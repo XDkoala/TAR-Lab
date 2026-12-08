@@ -39,7 +39,7 @@ _STAGES = {"researcher": ("文献调研与新颖性检查", "literature survey a
            "reviewer": ("模拟审稿与核查", "simulated review and checks"),
            "main": ("规划、派工与验收（主 Agent）", "planning, dispatch and acceptance (main agent)")}
 EVIDENCE_KINDS = frozenset({
-    "project.created", "project.charter", "project.charter_changed", "project.finished",
+    "project.created", "project.revision", "project.charter", "project.charter_changed", "project.finished",
     "project.derived",
     "intake.questions", "intake.answers", "intake.draft", "pi.decision", "pi.memory",
     "order.created", "order.finished", "order.reassigned", "user.question", "user.reply",
@@ -122,6 +122,9 @@ def collect(events: Sequence[Event], orders: Mapping[str, OrderState],
             decisions.append({"ts": e.ts.isoformat(), "what": "charter confirmed",
                               "detail": f"autonomy {c.autonomy}; approval points "
                                         f"{', '.join(c.approval_points) or 'none'}"})
+        elif e.kind == "project.revision":
+            decisions.append({"ts": e.ts.isoformat(), "what": "review round opened",
+                              "detail": f"round {e.payload['round']}; letter SHA-256 {e.payload['sha256']}"})
         elif e.kind == "project.charter_changed":
             # Events written before changes needed the user's yes carry no "by": a reply
             # (``qid``) settled them, otherwise the main agent did.

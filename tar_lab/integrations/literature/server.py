@@ -80,6 +80,10 @@ class LiteratureServer:
                 record["results"] = len(data["papers"])
             else:
                 return _text(f"Unknown tool {name!r}.", True)
+            papers = data.get("papers", [])
+            if name == "get_paper" and isinstance(data.get("paper"), dict):
+                papers = [data["paper"]]
+            record["papers"] = papers
             record["is_error"] = False
             return _text(data)
         except (SourceError, KeyError, ValueError, TypeError) as exc:

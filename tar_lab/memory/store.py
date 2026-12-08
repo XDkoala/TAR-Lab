@@ -39,6 +39,8 @@ import math
 import os
 import re
 import secrets
+import tempfile
+import tomllib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -47,7 +49,7 @@ from typing import Any
 
 KINDS = ("literature", "decision", "failure", "negative_result", "baseline", "config",
          "review", "lesson")
-SCOPES = ("private", "group")
+SCOPES = ("private", "group", "public")
 PROFILE = "profile.md"
 IMPORTS = "imports"
 REVIEWS = "reviews"
@@ -99,11 +101,14 @@ class Entry:
     stale_reason: str = ""
     origin: str = "project"  # "project" (drafted from a project's ledger) | "user" (import)
     author: str = ""  # who confirmed it; empty in entries older than this field
-    scope: str = "private"  # "private" | "group": which directory it was read from
+    scope: str = "private"  # "private" | "group" | "public": which directory it was read from
     shared: str = ""  # when it was put in the group's memory
     stale_by: str = ""  # who marked it stale
     overturned_by: str = ""  # the entry whose results made it stale, when there is one
     merged_into: str = ""  # the entry that replaced it; hidden while that entry exists
+
+    confirmed_by: str = ""
+    written_by: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -118,7 +123,7 @@ class Entry:
                  if isinstance(data, dict) else {})
         wrong = [f"`{n}` must be a string" for n in ("id", "kind", "title", "text", "created",
                                                       "status", "stale_reason", "origin", "author",
-                                                      "scope", "shared", "stale_by",
+                                                      "scope", "shared", "stale_by", "confirmed_by", "written_by",
                                                       "overturned_by", "merged_into")
                  if n in known and not isinstance(known[n], str)]
         wrong += [f"`{n}` must be {what}" for n, kinds, what in (
@@ -129,7 +134,7 @@ class Entry:
                          else f"missing {', '.join(missing)}")
         if wrong:
             raise ValueError("; ".join(wrong))
-        return cls(**{"project": {}, **known, "sources": tuple(known.get("sources", ())),
+        return cls(**{"project": {}, "confirmed_by": known.get("author", ""), **known, "sources": tuple(known.get("sources", ())),
                       "tags": tuple(known.get("tags", ()))})
 
     def line(self, width: int = 400) -> str:
@@ -143,8 +148,8 @@ class Entry:
             where = f"user material: {where}"
         text = self.text if len(self.text) <= width else self.text[:width] + "…"
         tags = f" [{', '.join(self.tags)}]" if self.tags else ""
-        if self.scope == "group":  # the user's own entries need no name
-            where += ", group" + (f", by {self.author}" if self.author else "")
+        if self.scope != "private":
+            where += f", {self.scope}" + (f", by {self.author}" if self.author else "")
         return (f"- [{self.id}] {self.kind}, {where}, {self.created[:10]}{stale}: {self.title}."
                 f"{tags} {text}")
 
@@ -167,22 +172,77 @@ class Memory:
     group: Path | None = field(default_factory=group_dir)
     user: str = field(default_factory=current_user)
 
+    public: Path | None = None
+    peer_dirs: tuple[Path, ...] = ()
+
+    @classmethod
+    def configured(cls, user: str | None = None) -> Memory:
+        """Build the view for a trusted caller. The CLI uses the OS account with a roster."""
+        roster = os.environ.get("TARLAB_MEMORY_ROSTER")
+        if not roster:
+            if user is not None and user != current_user():
+                raise ValueError("a membership roster is required to select another identity")
+            public = os.environ.get("TARLAB_PUBLIC_MEMORY_DIR")
+            return cls(user=user or current_user(), public=Path(public) if public else None)
+        import pwd
+
+        name = user or pwd.getpwuid(os.getuid()).pw_name
+        source = Path(roster).expanduser().resolve()
+        with source.open("rb") as f:
+            config = tomllib.load(f)
+        members = config["members"]
+        if name not in members:
+            raise ValueError(f"no memory membership configured for {name!r}")
+        member = members[name]
+        role = member.get("role", "student")
+        if role not in ("mentor", "student", "guest"):
+            raise ValueError(f"unknown memory role {role!r}")
+        def directory(value: str) -> Path:
+            return (source.parent / Path(value).expanduser()).resolve()
+        directories = [directory(row["private"]) for row in members.values()]
+        directories.extend(directory(value) for value in config.get("groups", {}).values())
+        if config.get("public"):
+            directories.append(directory(config["public"]))
+        if any(a.is_relative_to(b) or b.is_relative_to(a) for i, a in enumerate(directories)
+               for b in directories[i + 1:]):
+            raise ValueError("private, group and public directories must be separate")
+        group = member.get("group") if role != "guest" else None
+        peers = tuple(directory(other["private"]) for key, other in members.items()
+                      if role == "mentor" and group and key != name and other.get("group") == group)
+        return cls(directory(member["private"]), user=name,
+                   group=directory(config["groups"][group]) if group else None,
+                   public=directory(config["public"]) if config.get("public") else None,
+                   peer_dirs=peers)
+
     def __post_init__(self) -> None:
         if self.group is not None and self.group.resolve() == self.root.resolve():
             self.group = None
+        dirs = [p.resolve() for _, p in self._dirs()]
+        if len(dirs) != len(set(dirs)):
+            raise ValueError("memory directories for different owners or scopes must be distinct")
 
-    def _dir(self, scope: str) -> Path:
+    def directory(self, scope: str) -> Path:
         if scope not in SCOPES:
             raise ValueError(f"unknown scope {scope!r}; one of {', '.join(SCOPES)}")
         if scope == "private":
             return self.root
+        if scope == "public":
+            if self.public is None:
+                raise ValueError("no public memory directory configured")
+            return self.public
         if self.group is None:
             raise ValueError("no group memory configured (set TARLAB_GROUP_MEMORY_DIR to the "
                              "group's shared directory)")
         return self.group
 
     def _dirs(self) -> list[tuple[str, Path]]:
-        return [("private", self.root), *([("group", self.group)] if self.group else [])]
+        dirs = [("private", self.root)]
+        if self.group:
+            dirs.append(("group", self.group))
+        if self.public:
+            dirs.append(("public", self.public))
+        dirs.extend(("private", p) for p in self.peer_dirs)
+        return dirs
 
     def _path(self, entry_id: str) -> tuple[str, Path]:
         """The scope and file of an entry; KeyError when there is none."""
@@ -194,16 +254,17 @@ class Memory:
 
     def add(self, kind: str, title: str, text: str, project: dict[str, str],
             sources: Sequence[dict[str, Any]] = (), tags: Iterable[str] = (), *,
-            origin: str = "project", scope: str = "private") -> Entry:
+            origin: str = "project", scope: str = "private", written_by: str | None = None) -> Entry:
         if kind not in KINDS:
             raise ValueError(f"unknown memory kind {kind!r}; one of {', '.join(KINDS)}")
-        self._dir(scope)
+        self.directory(scope)
         now = datetime.now(UTC).isoformat(timespec="seconds")
         entry = Entry(f"m{secrets.token_hex(5)}", kind, title.strip(), text.strip(),
                       dict(project), tuple(sources), tuple(t.strip() for t in tags if t.strip()),
-                      now, origin=origin, author=self.user)
-        if scope == "group":
-            entry = self._for_group(entry, now)
+                      now, origin=origin, author=self.user, confirmed_by=self.user,
+                      written_by=self.user if written_by is None else written_by)
+        if scope != "private":
+            entry = replace(self._for_group(entry, now), scope=scope)
         self._write(entry)
         return entry
 
@@ -218,17 +279,31 @@ class Memory:
     def _write(self, entry: Entry, keep: dict[str, Any] | None = None) -> None:
         """Write ``entry`` where its scope says, keeping the fields of ``keep`` (the file as
         read) it does not know."""
-        where = self._dir(entry.scope)
-        where.mkdir(parents=True, exist_ok=True)
+        where = self.directory(entry.scope)
+        where.mkdir(mode=0o700 if entry.scope == "private" else 0o777, parents=True, exist_ok=True)
         path = where / f"{entry.id}.json"
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({**(keep or {}), **entry.to_dict()}, ensure_ascii=False,
-                                  indent=2),
-                       encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=where,
+                                         delete=False) as f:
+            tmp = Path(f.name)
+            try:
+                json.dump({**(keep or {}), **entry.to_dict()}, f, ensure_ascii=False, indent=2)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+        # Follow the directory's sharing policy just as an ordinary newly created file does.
+        if path.exists() and not path.is_symlink():
+            tmp.chmod(path.stat().st_mode & 0o666)
+        elif entry.scope != "private":
+            tmp.chmod(where.stat().st_mode & 0o666)
+        elif os.environ.get("TARLAB_MEMORY_ROSTER") and where.stat().st_mode & 0o2000:
+            # A setgid private directory can grant read access to a designated mentor group.
+            tmp.chmod(0o600 | (where.stat().st_mode & 0o040))
         tmp.replace(path)
 
     def _read(self, path: Path, scope: str = "private") -> tuple[Entry, dict[str, Any]]:
         """The entry in ``path`` and its raw JSON; ValueError says what is wrong with it."""
+        if path.is_symlink():
+            raise ValueError("memory entry must be a regular file in its configured directory")
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -264,44 +339,56 @@ class Memory:
         return sorted((e for e in found.values() if (stale or e.status == "active")
                        and (merged or e.merged_into not in found)), key=lambda e: e.created)
 
+    def _editable(self, entry_id: str) -> tuple[str, Path]:
+        scope, path = self._path(entry_id)
+        if scope == "private" and path.parent != self.root:
+            raise ValueError("another member's private entry is read-only")
+        return scope, path
+
     def retire(self, entry_id: str, reason: str, by_entry: str = "") -> Entry:
         """Mark an entry overturned by later results; it stays, flagged, with the reason, who
         flagged it and the entry that records the new result (``by_entry``), if any. Any
         member may flag a group entry."""
-        scope, path = self._path(entry_id)
+        scope, path = self._editable(entry_id)
         current, raw = self._read(path, scope)
+        if scope == "public":
+            self._mine(current, "retire")
         entry = replace(current, status="stale", stale_reason=reason.strip(), stale_by=self.user,
                         overturned_by=by_entry)
         self._write(entry, keep=raw)
         return entry
 
     def _mine(self, entry: Entry, what: str) -> None:
-        if entry.scope == "group" and entry.author and entry.author != self.user:
+        if entry.scope != "private" and entry.author and entry.author != self.user:
             raise ValueError(f"{entry.id} was shared by {entry.author}; only they {what} it "
                              "(you can mark it stale with a reason)")
 
     def delete(self, entry_id: str) -> None:
-        scope, path = self._path(entry_id)
+        scope, path = self._editable(entry_id)
         self._mine(self._read(path, scope)[0], "delete")
         path.unlink()
 
-    def share(self, entry_id: str) -> Entry:
+    def share(self, entry_id: str, target: str = "group") -> Entry:
         """Move one of the user's entries into the group's memory."""
-        scope, path = self._path(entry_id)
+        scope, path = self._editable(entry_id)
         current, raw = self._read(path, scope)
-        if scope == "group":
-            raise ValueError(f"{entry_id} is already in the group's memory")
-        entry = self._for_group(current, datetime.now(UTC).isoformat(timespec="seconds"))
+        if target not in ("group", "public"):
+            raise ValueError("share target must be group or public")
+        if scope == target:
+            raise ValueError(f"{entry_id} is already in the {target}'s memory")
+        self._mine(current, "share")
+        entry = replace(self._for_group(current, datetime.now(UTC).isoformat(timespec="seconds")),
+                        scope=target)
         self._write(entry, keep=raw)
         path.unlink()
         return entry
 
     def unshare(self, entry_id: str) -> Entry:
         """Take an entry the user shared back into their own memory."""
-        scope, path = self._path(entry_id)
+        scope, path = self._editable(entry_id)
         current, raw = self._read(path, scope)
-        if scope != "group":
-            raise ValueError(f"{entry_id} is not in the group's memory")
+        if scope == "private":
+            raise ValueError(f"{entry_id} is not shared")
         self._mine(current, "withdraw")
         entry = replace(current, scope="private", shared="")
         self._write(entry, keep=raw)
@@ -323,8 +410,8 @@ class Memory:
         entry was written). Returns one line per source handled."""
         scope, path = self._path(entry_id)
         entry, raw = self._read(path, scope)
-        if scope != "group":
-            raise ValueError(f"{entry_id} is not in the group's memory")
+        if scope == "private":
+            raise ValueError(f"{entry_id} is not shared")
         self._mine(entry, "archive the evidence of")
         sources, notes = [dict(s) for s in entry.sources], []
         for i in self.held(entry):
@@ -338,7 +425,7 @@ class Memory:
                 notes.append(f"{name}: changed since the entry was written, not copied")
                 continue
             rel = f"{EVIDENCE}/{entry.id}/{i:02d}-{Path(name).name}"
-            dest = self._dir("group") / rel
+            dest = self.directory("group") / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
             s.update(archived=rel, held_by=s.get("holder", entry.author), holder="group")
@@ -346,6 +433,15 @@ class Memory:
         if any("archived" in s for s in sources):
             self._write(replace(entry, sources=tuple(sources)), keep=raw)
         return notes
+
+    @staticmethod
+    def _age_weight(entry: Entry, history: Mapping[str, dict[str, Any]], now: datetime) -> float:
+        since = history.get(entry.id, {}).get("last_used") or entry.created
+        try:
+            days = (now - datetime.fromisoformat(since)).days
+        except (ValueError, TypeError):
+            return 1.0
+        return max(0.5, 1 / (1 + max(0, days - 180) / 365))
 
     def search(self, query: str, limit: int = 5, *, stale: bool = True) -> list[Entry]:
         """Entries sharing the most informative words with ``query``; rarer words count
@@ -359,10 +455,13 @@ class Memory:
                 for e in entries]
         df = {t: sum(1 for _, title, body in docs if t in title or t in body) for t in q}
         scored = []
+        history = self.usage(last_adoption=True)
+        today = datetime.now(UTC)
         for e, title, body in docs:
             score = sum(math.log(1 + len(docs) / df[t]) * (2 if t in title else 1)
                         for t in q if t in title or t in body)
             if score > 0:
+                score *= self._age_weight(e, history, today)
                 scored.append((score * (0.5 if e.status == "stale" else 1.0), e))
         scored.sort(key=lambda pair: -pair[0])
         return [e for _, e in scored[:limit]]
@@ -377,14 +476,21 @@ class Memory:
         query's keywords in other words and languages), taken in turn."""
         entries = self.entries()
         if len(entries) <= WHOLE_MEMORY:
-            return entries
+            history, now = self.usage(last_adoption=True), datetime.now(UTC)
+            return sorted(entries, key=lambda e: -self._age_weight(e, history, now))
         ranked = [self.search(q, limit) for q in (query, also) if q.strip()]
+        if model_dir := os.environ.get("TARLAB_VECTOR_MODEL"):
+            from .vectors import nearest
+            try:
+                ranked.append(nearest(Path(model_dir), entries, query, limit))
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                self.problems.append(f"vector search unavailable, using keywords: {exc}")
         out: dict[str, Entry] = {}
         for i in range(limit):
             for hits in ranked:
                 if i < len(hits):
                     out.setdefault(hits[i].id, hits[i])
-        return list(out.values())
+        return list(out.values())[:limit]
 
     def export(self) -> list[dict[str, Any]]:
         return [e.to_dict() for e in self.entries(merged=True)]
@@ -395,7 +501,7 @@ class Memory:
         An id already here is left alone and reported under ``differs`` when its content is
         not the same. Profiles, imports and usage logs are not taken. Returns the ids
         ``added``, ``same``, ``differs`` and the lines or files ``skipped``."""
-        where = self._dir(scope)
+        where = self.directory(scope)
         source = source.expanduser()
         raws: list[tuple[str, Any]] = []
         out: dict[str, list[str]] = {"added": [], "same": [], "differs": [], "skipped": []}
@@ -417,7 +523,8 @@ class Memory:
         else:
             raise ValueError(f"{source}: not a memory directory or an export file")
         mine = {e.id: e for e in self.entries(merged=True)}
-        content = ("kind", "title", "text", "tags", "status", "stale_reason")
+        content = ("kind", "title", "text", "tags", "status", "stale_reason", "origin",
+                   "author", "written_by", "confirmed_by", "project", "overturned_by")
         for label, raw in raws:
             try:
                 entry = Entry.from_dict(raw)
@@ -432,8 +539,8 @@ class Memory:
                 continue
             # Its sources point into the other memory's owner's files.
             placed = replace(entry, scope=scope, merged_into="")
-            if scope == "group":
-                placed = self._for_group(placed, datetime.now(UTC).isoformat(timespec="seconds"))
+            if scope != "private":
+                placed = replace(self._for_group(placed, datetime.now(UTC).isoformat(timespec="seconds")), scope=scope)
             where.mkdir(parents=True, exist_ok=True)
             self._write(placed)
             mine[entry.id] = placed
@@ -453,7 +560,9 @@ class Memory:
         lines: dict[str, list[str]] = {}
         for i in dict.fromkeys(ids):
             try:
-                scope, _ = self._path(i)
+                scope, path = self._path(i)
+                if path.parent in self.peer_dirs:
+                    continue
             except KeyError:
                 continue
             record = {"id": i, "what": what, "when": now, "project": key, "user": self.user}
@@ -462,12 +571,12 @@ class Memory:
             lines.setdefault(scope, []).append(json.dumps(record, ensure_ascii=False) + "\n")
         for scope, records in lines.items():
             try:
-                with (self._dir(scope) / USAGE).open("a", encoding="utf-8") as log:
+                with (self.directory(scope) / USAGE).open("a", encoding="utf-8") as log:
                     log.write("".join(records))
             except OSError as exc:
                 self.problems.append(f"{USAGE}: not written ({exc})")
 
-    def usage(self) -> dict[str, dict[str, Any]]:
+    def usage(self, *, last_adoption: bool = False) -> dict[str, dict[str, Any]]:
         """Per entry id: times ``shown`` and ``used``, in how many projects each
         (``shown_projects``, ``used_projects``), and when last (``last``)."""
         seen: dict[str, dict[str, Any]] = {}
@@ -488,9 +597,12 @@ class Memory:
                                         "_shown": set(), "_used": set()})
                 s[what] += 1
                 s[f"_{what}"].add(r.get("project", ""))
+                if what == "used":
+                    s["last_used"] = max(s.get("last_used", ""), str(r.get("when", "")))
                 s["last"] = max(s["last"], str(r.get("when", "")))
         return {i: {"shown": s["shown"], "used": s["used"], "last": s["last"],
-                    "shown_projects": len(s["_shown"]), "used_projects": len(s["_used"])}
+                    "shown_projects": len(s["_shown"]), "used_projects": len(s["_used"]),
+                    **({"last_used": s["last_used"]} if last_adoption and "last_used" in s else {})}
                 for i, s in seen.items()}
 
     def warnings(self) -> list[str]:
@@ -520,7 +632,7 @@ class Memory:
             return ""
 
     def set_profile(self, text: str, scope: str = "private") -> None:
-        path = self._dir(scope) / PROFILE
+        path = self.directory(scope) / PROFILE
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(text.strip() + "\n", encoding="utf-8")
@@ -606,7 +718,7 @@ class Memory:
         the snapshot; the profile draft is appended to ``profile.md``. Returns the entry id,
         or "profile"."""
         record, draft = self._pending(IMPORTS, draft_id)
-        self._dir(scope)
+        self.directory(scope)
         draft.update({k: v for k, v in edits.items() if v is not None})
         if draft["kind"] == "profile":
             dated = f"## From {record['title']} ({record['created'][:10]})"
@@ -624,7 +736,7 @@ class Memory:
                                 {"title": record["title"], "root": ", ".join(record["paths"]),
                                  "import": record["id"]},
                                 sources, draft.get("tags", []), origin="user",
-                                scope=scope).id
+                                scope=scope, written_by=record.get("model", "import")).id
         draft.update(state="accepted", entry_id=entry_id)
         self._save(IMPORTS, record)
         return entry_id
@@ -667,6 +779,10 @@ class Memory:
                              "(deleted, marked stale or merged); reject the draft and tidy "
                              "again")
         olds = [live[i] for i in draft["merges"]]
+        for e in olds:
+            self._editable(e.id)
+            if e.scope == "public":
+                self._mine(e, "merge")
         if len({e.scope for e in olds}) > 1:
             raise ValueError("the entries are no longer in the same memory (one was shared "
                              "or withdrawn); reject the draft and tidy again")
@@ -680,6 +796,7 @@ class Memory:
                        dict(olds[0].project) if same_project
                        else {"title": "; ".join(filter(None, titles))},
                        sources, draft.get("tags", []), scope=olds[0].scope,
+                       written_by=record.get("model", ""),
                        origin=olds[0].origin if len({e.origin for e in olds}) == 1 else "project")
         for e in olds:
             _, path = self._path(e.id)

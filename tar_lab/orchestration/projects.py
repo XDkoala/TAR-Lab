@@ -19,19 +19,22 @@ Typical flow::
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import shutil
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
 from tar_lab.agents.main_agent import JsonModel, MainAgent
+from tar_lab.core import seal
 from tar_lab.core.charter import ENTRIES, Charter, Entry
 from tar_lab.core.ledger import Event, Ledger, OrderState
 from tar_lab.core.machine import describe
@@ -102,7 +105,7 @@ def open_lab(root: Path, on_attention: Callable[[str, OrderState], None] | None 
         cast(JsonModel, k.executors[second]), k.project.root, machine)
     return Lab(k, agent, default_notifier(), tiers=registry.tiers(k.executors),
                check_requirements=True, dispatcher=dispatcher,
-               venue_brief=venue_brief, venue_facts=venue_facts, memory=Memory(),
+               venue_brief=venue_brief, venue_facts=venue_facts, memory=Memory.configured(),
                remote_hosts=_remote_hosts())
 
 
@@ -196,7 +199,7 @@ def shelved_summary(old_root: Path, memory: Memory | None = None,
         orders = ledger.orders()
     finally:
         ledger.close()
-    charters = [e for e in events if e.kind in ("project.charter", "project.charter_changed")]
+    charters = [e for e in events if e.kind in ("project.charter", "project.charter_changed", "project.revision")]
     lines = [f"# {heading}: {old_root}", ""]
     if charters:
         c = Charter.from_dict(charters[-1].payload["charter"])
@@ -399,7 +402,7 @@ def import_memory(paths: Sequence[Path], note: str = "", language: str = "Chines
     from tar_lab.memory import ingest
     from tar_lab.memory.recall import JsonModel as RecallModel
 
-    memory = memory or Memory()
+    memory = memory or Memory.configured()
     executors = registry.build()
     main = registry.main_executor(executors)
     log_dir = memory.root / "imports" / "logs" / datetime.now(UTC).strftime("%Y%m%d%H%M%S")
@@ -418,7 +421,7 @@ def onboard(direction: str, language: str = "Chinese", memory: Memory | None = N
     from tar_lab.memory import onboard as onboarding
     from tar_lab.memory.recall import JsonModel as RecallModel
 
-    memory = memory or Memory()
+    memory = memory or Memory.configured()
     executors = registry.build()
     main = registry.main_executor(executors)
     with tempfile.TemporaryDirectory() as tmp:
@@ -437,7 +440,7 @@ def handoff(paths: Sequence[Path], memory: Memory | None = None, *,
     and no drafts waiting (blocks for the model); the drafts wait for the user."""
     from . import handoff as handover
 
-    memory = memory or Memory()
+    memory = memory or Memory.configured()
     report = handover.check(paths, memory)
     if draft:
         for p in report["projects"]:
@@ -455,7 +458,7 @@ def tidy_memory(language: str = "Chinese", memory: Memory | None = None) -> dict
     from tar_lab.memory import tidy
     from tar_lab.memory.recall import JsonModel as RecallModel
 
-    memory = memory or Memory()
+    memory = memory or Memory.configured()
     executors = registry.build()
     main = registry.main_executor(executors)
     with tempfile.TemporaryDirectory() as tmp:
@@ -472,7 +475,7 @@ def tidy_memory(language: str = "Chinese", memory: Memory | None = None) -> dict
 def memory_stats(memory: Memory | None = None) -> list[dict[str, Any]]:
     """Every entry with how often it was shown to agents and used by decisions, most used
     first."""
-    memory = memory or Memory()
+    memory = memory or Memory.configured()
     usage = memory.usage()
     none = {"shown": 0, "used": 0, "last": "", "shown_projects": 0, "used_projects": 0}
     rows = [{"id": e.id, "kind": e.kind, "title": e.title, "scope": e.scope,
@@ -482,30 +485,30 @@ def memory_stats(memory: Memory | None = None) -> list[dict[str, Any]]:
 
 
 def merge_drafts(memory: Memory | None = None) -> list[dict[str, Any]]:
-    return (memory or Memory()).merge_drafts()
+    return (memory or Memory.configured()).merge_drafts()
 
 
 def accept_merge(draft_id: str, memory: Memory | None = None, **edits: Any) -> dict[str, Any]:
     return {"draft_id": draft_id,
-            "entry_id": (memory or Memory()).accept_merge(draft_id, **edits)}
+            "entry_id": (memory or Memory.configured()).accept_merge(draft_id, **edits)}
 
 
 def reject_merge(draft_id: str, memory: Memory | None = None) -> dict[str, Any]:
-    (memory or Memory()).reject_merge(draft_id)
+    (memory or Memory.configured()).reject_merge(draft_id)
     return {"draft_id": draft_id, "state": "rejected"}
 
 
 def import_drafts(memory: Memory | None = None) -> list[dict[str, Any]]:
-    return (memory or Memory()).import_drafts()
+    return (memory or Memory.configured()).import_drafts()
 
 
 def accept_import(draft_id: str, memory: Memory | None = None, **edits: Any) -> dict[str, Any]:
     return {"draft_id": draft_id,
-            "entry_id": (memory or Memory()).accept_import(draft_id, **edits)}
+            "entry_id": (memory or Memory.configured()).accept_import(draft_id, **edits)}
 
 
 def reject_import(draft_id: str, memory: Memory | None = None) -> dict[str, Any]:
-    (memory or Memory()).reject_import(draft_id)
+    (memory or Memory.configured()).reject_import(draft_id)
     return {"draft_id": draft_id, "state": "rejected"}
 
 
@@ -571,6 +574,63 @@ def pause(root: Path) -> dict[str, Any]:
 def stop(root: Path) -> dict[str, Any]:
     with _lab(root) as lab:
         return {"cancelled": lab.stop()}
+
+
+def revise(root: Path, reviews: Path, hours: float, extra_budget: float = 0) -> dict[str, Any]:
+    """Open a review round in the finished project, preserving its ledger and sealed run."""
+    from .service import runner_lock
+
+    if not math.isfinite(hours) or hours <= 0 or not math.isfinite(extra_budget) or extra_budget < 0:
+        raise ValueError("hours must be positive and extra budget non-negative")
+    text = reviews.read_text(encoding="utf-8").strip()
+    if not text:
+        raise ValueError("empty review letter")
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    with runner_lock(root.resolve()) as acquired, _lab(root) as lab:
+        if not acquired:
+            raise ValueError("a project runner is active")
+        charter = lab.charter()
+        rounds = [e for e in lab.ledger.events() if e.kind == "project.revision"]
+        if lab.status() != "finished" or charter is None:
+            if (rounds and rounds[-1].payload["sha256"] == digest
+                    and rounds[-1].payload["charter"]["deadline_hours"] == hours
+                    and rounds[-1].payload.get("extra_budget", 0) == extra_budget):
+                return dict(rounds[-1].payload)
+            raise ValueError("only a finished project can start a review round")
+        unfinished = [oid for oid, state in lab.ledger.orders().items() if not state.terminal]
+        if unfinished:
+            raise ValueError("settle outstanding orders before revising: " + ", ".join(unfinished))
+        ws = lab.kernel.project.workspace
+        if not (ws / "paper" / "main.tex").is_file():
+            raise ValueError("the submitted paper is missing paper/main.tex")
+        base = ws / "inputs" / "revisions"
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=base) as tmp:
+            dest = Path(tmp) / "round"
+            dest.mkdir()
+            shutil.copytree(ws / "paper", dest / "paper", symlinks=True)
+            if any(p.is_symlink() for p in (dest / "paper").rglob("*")):
+                raise ValueError("submitted paper contains symlinks; materialize the files first")
+            results = [p.relative_to(ws).as_posix() for p in (ws / "results").rglob("*")
+                       if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(ws.resolve())]
+            before = seal.fingerprint(ws, sorted(results))
+            if None in before.values():
+                raise ValueError("could not fingerprint all submitted results")
+            (dest / "results-before.json").write_text(json.dumps(before), encoding="utf-8")
+            (dest / "reviews.md").write_text(text, encoding="utf-8")
+            for name in ("review_points.json", "review_response.md"):
+                old = ws / "reports" / name
+                if old.is_file():
+                    shutil.copyfile(old, dest / name)
+            # Unique even after interruption between publishing files and appending the event.
+            target = base / f"{len(rounds)+1:04d}-{Path(tmp).name}"
+            dest.rename(target)
+        rel = target.relative_to(ws).as_posix()
+        updated = replace(charter, entry="review", deadline_hours=hours,
+                          budget_usd=charter.budget_usd + extra_budget)
+        payload = {"round": len(rounds)+1, "inputs": rel, "sha256": digest, "extra_budget": extra_budget,
+                   "charter": updated.to_dict(), "submitted": f"{rel}/paper"}
+        return lab.ledger.append("project.revision", None, payload).payload
 
 
 def resume(root: Path) -> dict[str, Any]:

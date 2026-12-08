@@ -48,9 +48,8 @@ def remote_lease(lab: Lab) -> Mapping[str, Any] | None:
 
 def remote_host(lab: Lab, left: float | None = None) -> Host | None:
     """The machine remote work goes to: the one that is running (an open lease), else the
-    one the user was asked to start, else the first configured machine whose worst case
-    (price x time cap) fits ``left``, the budget that remains. The order in ``remote.toml``
-    is the user's order of preference. When none fits, the one with the smallest worst case
+    one the user was asked to start, else the cheapest hourly rate whose worst case
+    (price x time cap) fits ``left``, the budget that remains. Configuration order breaks ties. When none fits, the one with the smallest worst case
     is returned, for the caller to refuse with its numbers."""
     hosts = lab.remote_hosts or {}
     lease = remote_lease(lab)
@@ -60,14 +59,14 @@ def remote_host(lab: Lab, left: float | None = None) -> Host | None:
                   if q.payload.get("purpose") == "remote_start"), None)
     if isinstance(asked, str) and asked in hosts:
         return hosts[asked]
-    if left is None:
-        return next(iter(hosts.values()), None)
 
     def worst(h: Host) -> float:
         return h.marginal_usd_per_hour * h.max_hours
 
-    return next((h for h in hosts.values() if worst(h) <= left),
-                min(hosts.values(), key=worst, default=None))
+    eligible = [h for h in hosts.values() if left is None or worst(h) <= left]
+    if eligible:
+        return min(eligible, key=lambda h: h.marginal_usd_per_hour)
+    return min(hosts.values(), key=worst, default=None)
 
 def held(lab: Lab) -> list[dict[str, Any]]:
     released = {e.payload["order_id"] for e in lab._events("remote.released")}
@@ -82,7 +81,7 @@ def remote_lines(lab: Lab) -> list[str]:
     lease = remote_lease(lab)
     lines = [("## Remote GPU machines (set `compute` to \"remote\" on engineer or "
              "final_eval orders that need one; the platform uses the running machine, else "
-             "the first below whose worst-case cost fits the remaining budget; `host` names "
+             "the lowest hourly price whose worst-case cost fits the remaining budget; `host` names "
              "one instead, e.g. for the GPU memory a run needs; one machine at a time)")]
     for h in hosts.values():
         price = h.price_note or "price not configured"
@@ -321,7 +320,7 @@ def remote_upkeep(lab: Lab) -> None:
         transport = lab.remote_transport(host)
         running = transport.unfinished()
     except RemoteError:
-        running = []
+        return None  # Unknown job state; retry next tick before declaring the host idle.
     if not running:
         stop_remote(lab, f"idle for {host.idle_minutes:g} minutes")
     return None

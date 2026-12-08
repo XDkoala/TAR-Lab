@@ -21,6 +21,7 @@ import os
 import platform
 import shutil
 import subprocess
+import tempfile
 from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
@@ -34,6 +35,7 @@ from tar_lab.memory.ingest import SKIP_DIRS, _secret
 from .kernel import Project
 
 MANIFEST = "MANIFEST.json"
+RECIPE = "eval/final/reproduction.json"
 ENV_FILES = ("requirements*.txt", "pyproject.toml", "uv.lock", "poetry.lock", "environment.yml",
              "environment.yaml", "Pipfile.lock", "setup.py", "setup.cfg", "Dockerfile")
 
@@ -50,7 +52,43 @@ def _walk(ws: Path, sealed: set[str]) -> list[str]:
     return sorted(out)
 
 
-def pack(root: Path, out: Path, *, max_file_mb: float = 100) -> dict[str, Any]:
+def _relative(ws: Path, name: str) -> Path:
+    path = Path(name)
+    if not name or path.is_absolute() or ".." in path.parts or not (ws / path).resolve().is_relative_to(ws.resolve()):
+        raise ValueError(f"expected a workspace-relative file: {name!r}")
+    return ws / path
+
+
+def recipe(ws: Path, required: bool = False) -> dict[str, Any]:
+    path = ws / RECIPE
+    if not path.exists() and not required:
+        return {}
+    if not path.is_file():
+        raise ValueError(f"portable reproduction needs {RECIPE}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not data:
+        raise ValueError("invalid reproduction recipe")
+    command = data.get("command")
+    protocol = ws / seal.PROTOCOL
+    if not isinstance(command, str) or not command.strip() or not protocol.is_file() or command not in protocol.read_text():
+        raise ValueError("reproduction command must appear in the sealed protocol")
+    lock = data.get("environment_lock")
+    if not isinstance(lock, str) or not _relative(ws, lock).is_file():
+        raise ValueError("supply an existing environment_lock")
+    datasets = data.get("datasets")
+    if not isinstance(datasets, list) or (not datasets and not data.get("data_generation")):
+        raise ValueError("list datasets with source, path and sha256, or document data_generation")
+    for item in datasets:
+        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip()
+                                                 for k in ("source", "path", "sha256")):
+            raise ValueError("invalid dataset record")
+        file = _relative(ws, item["path"])
+        if _secret(file) or not file.is_file() or seal._sha256(file) != item["sha256"]:
+            raise ValueError(f"dataset missing or hash mismatch: {item['path']}")
+    return data
+
+
+def pack(root: Path, out: Path, *, max_file_mb: float = 100, portable: bool = False) -> dict[str, Any]:
     """Write the package for the project at ``root`` into the new directory ``out`` and
     return its manifest."""
     project = Project(root)
@@ -61,18 +99,43 @@ def pack(root: Path, out: Path, *, max_file_mb: float = 100) -> dict[str, Any]:
         raise ValueError(f"{out} exists and is not empty")
     if out.is_relative_to(project.workspace):
         raise ValueError("write the package outside the project's workspace")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        staging = Path(tmp) / "package"
+        result = _pack(project, staging, max_file_mb, portable)
+        staging.rename(out)
+        return result
+
+
+def pack_on_finish(project: Project, decision_seq: int) -> str | None:
+    """Publish one package per approved submission with final evaluation results."""
+    ws = project.workspace
+    if not (ws / seal.PROTOCOL).is_file() or not (ws / seal.RESULTS_DIR).is_dir():
+        return None
+    rel = f"artifacts/reproduction-{decision_seq}"
+    target = project.root / rel
+    if not target.exists():
+        pack(project.root, target)
+    if not verify(target)["ok"]:
+        raise ValueError(f"reproduction package failed verification: {target}")
+    return rel
+
+
+def _pack(project: Project, out: Path, max_file_mb: float, portable: bool) -> dict[str, Any]:
+    out.mkdir()
     ledger = Ledger(project.ledger_path)
     try:
         events, orders = ledger.events(), ledger.orders()
     finally:
         ledger.close()
     ws = project.workspace
+    reproduction = recipe(ws, required=portable)
     sealed = set(seal.sealed_files(ws))
     limit = int(max_file_mb * (1 << 20))
     files: list[dict[str, Any]] = []
     left_out: list[dict[str, Any]] = []
     for rel in _walk(ws, sealed):
-        path = ws / rel
+        path = _relative(ws, rel)
         size, digest = path.stat().st_size, seal._sha256(path)
         why = ("may hold credentials" if _secret(path) else
                f"larger than {max_file_mb:g} MB" if size > limit else "")
@@ -84,7 +147,12 @@ def pack(root: Path, out: Path, *, max_file_mb: float = 100) -> dict[str, Any]:
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dest)
         files.append({"path": rel, "bytes": size, "sha256": digest})
-    charters = [e for e in events if e.kind in ("project.charter", "project.charter_changed")]
+    if reproduction:
+        packed_paths = {f["path"] for f in files}
+        required = {RECIPE, seal.PROTOCOL, reproduction["environment_lock"]}
+        if missing := required - packed_paths:
+            raise ValueError("required recipe or environment file omitted: " + ", ".join(sorted(missing)))
+    charters = [e for e in events if e.kind in ("project.charter", "project.charter_changed", "project.revision")]
     charter = Charter.from_dict(charters[-1].payload["charter"]) if charters else None
     verified = {e.payload["seal_seq"]: e.payload for e in events if e.kind == "eval.verified"}
     runs = []
@@ -96,6 +164,7 @@ def pack(root: Path, out: Path, *, max_file_mb: float = 100) -> dict[str, Any]:
                      "changed_during_the_run": None if check is None else check["changed"]})
     manifest = {
         "project": charter.title if charter else "", "goal": charter.goal if charter else "",
+        "reproduction": reproduction,
         "packed": datetime.now(UTC).isoformat(timespec="seconds"),
         "tar_lab": metadata.version("tar-lab"),
         "packed_on": {"os": f"{platform.system()} {platform.release()}",
@@ -233,10 +302,10 @@ def compare(original: Path, again: Path, *, rtol: float = 1e-6,
             "files_that_differ_but_are_not_json": other,
             "missing_in_rerun": sorted(set(a) - set(b)),
             "new_in_rerun": sorted(set(b) - set(a)),
-            "match": compared > 0 and not differences and not other and not set(a) - set(b)}
+            "match": compared > 0 and not differences and not other and set(a) == set(b)}
 
 
-def rerun(pack_dir: Path, workdir: Path, command: str, *, rtol: float = 1e-6,
+def rerun(pack_dir: Path, workdir: Path, command: str | None = None, *, data_dir: Path | None = None, rtol: float = 1e-6,
           timeout: float | None = None) -> dict[str, Any]:
     """Run ``command`` (which the packaged protocol must contain) in a copy of the package's
     workspace at ``workdir`` and compare the new ``results/final`` with the packaged one."""
@@ -246,14 +315,34 @@ def rerun(pack_dir: Path, workdir: Path, command: str, *, rtol: float = 1e-6,
     ws = pack_dir.expanduser().resolve() / "workspace"
     protocol = ws / seal.PROTOCOL
     text = protocol.read_text(encoding="utf-8") if protocol.is_file() else ""
-    if not command.strip() or " ".join(command.split()) not in " ".join(text.split()):
+    reproduction = checked["manifest"].get("reproduction", {})
+    if reproduction and json.loads((ws / RECIPE).read_text()) != reproduction:
+        raise ValueError("the manifest reproduction recipe differs from the packaged file")
+    command = command or reproduction.get("command")
+    if not command or not command.strip() or " ".join(command.split()) not in " ".join(text.split()):
         raise ValueError(f"the command is not in the packaged protocol ({seal.PROTOCOL}); "
                          "copy it from there as written")
     workdir = workdir.expanduser().resolve()
+    if workdir.is_relative_to(pack_dir.expanduser().resolve()):
+        raise ValueError("rerun outside the original package")
     if workdir.exists() and any(workdir.iterdir()):
         raise ValueError(f"{workdir} exists and is not empty")
+    to_restore = []
+    for item in reproduction.get("datasets", []):
+        dst = _relative(ws, item["path"])
+        if not dst.is_file() and data_dir is not None:
+            src = _relative(data_dir, item["path"])
+            if src.is_file() and seal._sha256(src) == item["sha256"]:
+                to_restore.append((src, _relative(workdir, item["path"])))
+                continue
+        if not dst.is_file() or seal._sha256(dst) != item["sha256"]:
+            raise ValueError(f"restore dataset {item['path']} from {item['source']} using --data-dir")
     shutil.copytree(ws, workdir, dirs_exist_ok=True)
+    for src, target in to_restore:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, target)
     shutil.rmtree(workdir / seal.RESULTS_DIR, ignore_errors=True)
+    before = seal.fingerprint(workdir)
     log = workdir / "repro_rerun.log"
     with log.open("w", encoding="utf-8") as out:
         try:
@@ -263,9 +352,7 @@ def rerun(pack_dir: Path, workdir: Path, command: str, *, rtol: float = 1e-6,
         except subprocess.TimeoutExpired:
             out.write(f"\n[tarlab] timed out after {timeout:.0f}s\n")
             code = 124
-    sealed_now = {p: seal._sha256(workdir / p)
-                  for p in seal.sealed_files(workdir)}
-    before = {f["path"]: f["sha256"] for f in checked["manifest"]["files"]}
-    touched = sorted(p for p, digest in sealed_now.items() if p in before and before[p] != digest)
-    return {"returncode": code, "log": str(log), "sealed_files_changed_by_the_rerun": touched,
-            **compare(ws / seal.RESULTS_DIR, workdir / seal.RESULTS_DIR, rtol=rtol)}
+    touched = seal.changes(before, workdir)
+    result = compare(ws / seal.RESULTS_DIR, workdir / seal.RESULTS_DIR, rtol=rtol)
+    result["match"] = result["match"] and code == 0 and not touched
+    return {"returncode": code, "log": str(log), "sealed_files_changed_by_the_rerun": touched, **result}

@@ -55,8 +55,13 @@ def test_open_items_of_a_project_are_listed(tmp_path: Path) -> None:
     lab.reject_memory(lab.memory_drafts()[-1]["draft_id"])
     p = handoff.check([root], mem)["projects"][0]
     assert p["failed_unrecorded"] == [] and p["decisions_since_drafting"] == []
-    assert not handoff.open_items(p)
-    assert {e["id"] for e in handoff.check([], mem)["private"]} == {mem_entry.id, eid}
+    assert len(p["decisions_unrecorded"]) == 1 and handoff.open_items(p)
+    seq = p["decisions_unrecorded"][0]["seq"]
+    [d] = lab._record_drafts([{**lesson("why the plan stayed"), "evidence": [f"event:{seq}"]}], None)
+    recorded = lab.accept_memory(d)
+    assert not handoff.open_items(handoff.check([root], mem)["projects"][0])
+    assert handoff.check([root], Memory(tmp_path / "someone", user="someone"))["projects"] == []
+    assert {e["id"] for e in handoff.check([], mem)["private"]} == {mem_entry.id, eid, recorded}
 
 
 def test_draft_asks_only_projects_with_open_items_and_no_waiting_drafts(

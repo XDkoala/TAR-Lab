@@ -75,7 +75,9 @@ def paper_text(paper_id: str, papers_dir: Path) -> str | None:
     for suffix in (".txt", ".md"):
         path = papers_dir / f"{paper_id}{suffix}"
         if path.is_file():
-            return path.read_text(encoding="utf-8", errors="replace")
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if text.strip():
+                return text
     pdf = papers_dir / f"{paper_id}.pdf"
     if pdf.is_file() and shutil.which("pdftotext"):
         run = subprocess.run(["pdftotext", "-layout", str(pdf), "-"], capture_output=True,
@@ -139,10 +141,12 @@ def run_review(model: JsonModel, papers: Sequence[Paper], papers_dir: Path, *, v
             rows.append({"id": p.id, "title": p.title, "skipped": "no readable text in "
                          f"{papers_dir} (expected {p.id}.pdf, .txt or .md)"})
             continue
-        data, used = model.ask(prompt(anonymise(text), venue, scale, threshold), SCHEMA,
+        blind_text = anonymise(text)
+        data, used = model.ask(prompt(blind_text, venue, scale, threshold), SCHEMA,
                                cwd=log_dir, log_dir=log_dir / re.sub(r"\W", "_", p.id))
         usage = usage + used
         rows.append({"id": p.id, "title": p.title, "outcome": p.outcome,
+                     "input_sha256": hashlib.sha256(blind_text.encode()).hexdigest(),
                      "human_mean": p.mean, "human_ratings": p.ratings,
                      "rating": float(data["rating"]), "decision": data["decision"],
                      "weaknesses": list(data["weaknesses"])[:5]})

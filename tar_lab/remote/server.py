@@ -232,8 +232,8 @@ class RemoteServer:
             raise RemoteError("start the final evaluation first")
         job = started[-1].payload["job_id"]
         state = t.job(job, 20)
-        if state["state"] == "running":
-            raise RemoteError("the final evaluation job is still running")
+        if state["state"] != "finished":
+            raise RemoteError(f"cannot collect the final evaluation: job {job} is {state['state']}")
         after = t.hashes(present)
         changed = sorted(f for f in present if after.get(f) != files[f])
         out = f"{seal.RESULTS_DIR}/{self.order_id}"

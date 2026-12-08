@@ -88,7 +88,7 @@ class ProjectState:
 
     def charter(self) -> Charter | None:
         events = [e for e in self.ledger.events()
-                  if e.kind in ("project.charter", "project.charter_changed")]
+                  if e.kind in ("project.charter", "project.charter_changed", "project.revision")]
         return Charter.from_dict(events[-1].payload["charter"]) if events else None
 
     def model_of(self, executor: str) -> str:
@@ -128,7 +128,9 @@ class ProjectState:
         by_kind: dict[str, list[Event]] = {}
         for e in events:
             by_kind.setdefault(e.kind, []).append(e)
-        charters = by_kind.get("project.charter", []) + by_kind.get("project.charter_changed", [])
+        revisions = by_kind.get("project.revision", [])
+        round_start = revisions[-1].seq if revisions else 0
+        charters = by_kind.get("project.charter", []) + by_kind.get("project.charter_changed", []) + revisions
         charter = (Charter.from_dict(max(charters, key=lambda e: e.seq).payload["charter"])
                    if charters else None)
         orders = self.ledger.orders()
@@ -139,18 +141,18 @@ class ProjectState:
 
         answered = {e.payload["qid"] for e in by_kind.get("user.reply", [])}
         questions = {e.payload["qid"]: e.payload for e in by_kind.get("user.question", [])
-                     if e.payload["qid"] not in answered}
+                     if e.seq > round_start and e.payload["qid"] not in answered}
         agents = [self.order_view(oid, st, gpu) for oid, st in orders.items()
                   if st.status == "running"]
         main = self._main_agent(len(decisions))
         if main is not None:
             agents.insert(0, main)
 
-        last = max((e for k in ("project.finished", "project.suspended", "project.resumed")
+        last = max((e for k in ("project.finished", "project.suspended", "project.resumed", "project.revision")
                     for e in by_kind.get(k, [])), key=lambda e: e.seq, default=None)
         if charter is None:
             phase = "intake"
-        elif by_kind.get("project.finished"):
+        elif any(e.seq > round_start for e in by_kind.get("project.finished", [])):
             phase = "finished"
         elif last is not None and last.kind == "project.suspended":
             phase = "suspended"

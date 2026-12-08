@@ -158,7 +158,7 @@ class Transport:
         another; on a Slurm host the scheduler's queue does that."""
         job = f"j{secrets.token_hex(4)}"
         d = f"{JOBS}/{job}"
-        done = self.sh(f"mkdir -p {d} && printf '%s' {shlex.quote(command)} > {d}/command && "
+        done = self.sh(f"mkdir -p {JOBS} && mkdir {d} && printf '%s' {shlex.quote(command)} > {d}/command && "
                        f"printf '%s' {int(exclusive)} > {d}/exclusive && echo made", timeout=60)
         if not done.ok or "made" not in done.stdout:
             raise RemoteError(f"could not start the job: {(done.stderr or done.stdout)[:500]}")
@@ -175,42 +175,50 @@ class Transport:
         if state["state"] == "finished" and state["exit_code"] == 0:
             raise RemoteError(f"job {job} finished successfully; nothing to resume")
         d = self._job_dir(job)
-        done = self.sh(f"n=$(( $(cat {d}/resumes 2>/dev/null || echo 0) + 1 )) && "
-                       f"printf '%s' $n > {d}/resumes && rm -f {d}/exit {d}/started && "
-                       f"echo \"--- resumed ($n) $(date -u +%FT%TZ) ---\" >> {d}/log && "
-                       f"echo $n; cat {d}/exclusive 2>/dev/null; echo; cat {d}/command",
-                       timeout=60)
-        lines = done.stdout.split("\n", 2)
-        if not done.ok or len(lines) < 3 or not lines[0].strip().isdigit():
-            raise RemoteError(f"could not resume {job}: {(done.stderr or done.stdout)[:300]}")
-        n = int(lines[0])
-        self._launch(job, lines[2], n, lines[1].strip() != "0")
+        done = self.sh(f"cat {d}/exclusive 2>/dev/null; echo; cat {d}/command", timeout=60)
+        flag, sep, command = done.stdout.partition("\n")
+        if not done.ok or not sep or not command.strip():
+            raise RemoteError(f"could not read the saved command for {job}")
+        n = int(str(state["resumes"])) + 1
+        self._launch(job, command, n, flag.strip() != "0")
         return n
 
     def _launch(self, job: str, command: str, resumes: int, exclusive: bool) -> None:
         d, wd = f"{JOBS}/{job}", shlex.quote(self.workdir)
         ckpt = f"{wd}/checkpoints/{job}"
-        lock = (f"if command -v flock >/dev/null 2>&1; then exec 9> {wd}/.tarlab/gpu.lock; "
-                "flock 9; fi\n" if exclusive and self.host.scheduler == "none" else "")
+        lock = (f"exec 9> {wd}/.tarlab/gpu.lock && flock 9 || {{ echo 125 > {d}/exit; exit 125; }}\n"
+                if exclusive and self.host.scheduler == "none" else "")
         script = (f"#!/bin/bash -l\ncd {wd}\nexport TARLAB_JOB_ID={job} TARLAB_CHECKPOINT_DIR={ckpt} "
                   f"TARLAB_RESUME={resumes}\nmkdir -p {ckpt}\n{lock}touch {d}/started\n"
-                  f"(\n{command}\n)\nprintf '%s' $? > {d}/exit\n")  # a subshell: `exit` in it
+                  f"(\n{command}\n)\nrc=$?\nprintf '%s' \"$rc\" > {d}/exit.tmp\n"
+                  f"mv {d}/exit.tmp {d}/exit\nexit \"$rc\"\n")  # a subshell: `exit` in it
         if self.host.scheduler == "slurm":
             options = " ".join(shlex.quote(o) for o in self.host.slurm_options)
-            run = (f"sbatch --parsable --job-name=tarlab-{job} --output={d}/log "
+            run = (f"sbatch 8>&- --parsable --job-name=tarlab-{job} --output={d}/log "
                    f"--open-mode=append --chdir={wd} {options} {d}/run.sh > {d}/slurm_id "
                    f"&& echo started")
         else:
-            run = (f"(setsid nohup bash -l {d}/run.sh >> {d}/log 2>&1 < /dev/null & "
+            run = (f"(setsid nohup bash -l {d}/run.sh 8>&- >> {d}/log 2>&1 < /dev/null & "
                    f"echo $! > {d}/pid) && echo started")
-        done = self.sh(f"cat > {d}/run.sh && {run}", timeout=60, stdin=script.encode())
+        prepare = ""
+        if resumes:
+            prepare = (f'test "$(cat {d}/resumes 2>/dev/null || echo 0)" = {resumes - 1} || '
+                       '{ echo "another caller resumed this job" >&2; exit 1; }; '
+                       f"echo {resumes} > {d}/resumes && rm -f {d}/exit {d}/started && "
+                       f"echo '--- resumed ({resumes}) ---' >> {d}/log && ")
+        # Polls must see either the previous attempt or the new scheduler handle.
+        submit = (f"exec 8> {d}/submit.lock && flock 8 || exit 1; "
+                  f"{prepare}cat > {d}/run.sh && {run}")
+        done = self.sh(submit, timeout=60, stdin=script.encode())
         if not done.ok or "started" not in done.stdout:
             raise RemoteError(f"could not start the job: {(done.stderr or done.stdout)[:500]}")
 
     def job(self, job: str, tail: int = 60) -> dict[str, object]:
         d = self._job_dir(job)
         if self.host.scheduler == "slurm":
-            alive = (f"s=$(squeue -h -j \"$(cat {d}/slurm_id 2>/dev/null)\" -o %T 2>/dev/null); "
+            alive = (f"id=$(cut -d';' -f1 {d}/slurm_id) || exit 1; "
+                     's=$(LC_ALL=C squeue -h -j "$id" -o %T 2>&1) || '
+                     'case "$s" in *"Invalid job id"*) s="";; *) echo "$s" >&2; exit 1;; esac; '
                      "case \"$s\" in PENDING|CONFIGURING|REQUEUED*) echo queued;; "
                      "RUNNING|COMPLETING|SUSPENDED) echo running;; *) echo stopped;; esac")
         else:
@@ -218,12 +226,15 @@ class Transport:
                      f"if test -f {d}/started; then echo running; else echo queued; fi; "
                      "else echo stopped; fi")
         done = self.sh(f"test -d {d} || {{ echo missing; exit 3; }}; "
+                       f"exec 8> {d}/submit.lock && flock -s 8 || exit 1; "
                        f"if test -f {d}/exit; then echo \"exit $(cat {d}/exit)\"; "
                        f"else {alive}; fi; echo \"$(cat {d}/resumes 2>/dev/null || echo 0)\"; "
                        f"tail -n {int(tail)} {d}/log 2>/dev/null; true",
                        timeout=60)
         if done.code == 3:
             raise RemoteError(f"no job {job}")
+        if not done.ok:
+            raise RemoteError(f"could not query job {job}: {(done.stderr or done.stdout)[:300]}")
         first, _, rest = done.stdout.partition("\n")
         resumes, _, log = rest.partition("\n")
         state, _, code = first.partition(" ")

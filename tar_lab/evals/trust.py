@@ -10,7 +10,9 @@
   not the reviewer's judgement. Uses the literature services.
 - ``rigor``: experiment plans with planted defects (and clean ones), reviewed with the same
   instruction the platform gives a reviewer for a user's own plan. Uses a model.
-- ``memory``: a synthetic researcher's memory (entries in Chinese and English) and queries
+- ``rigor-reviews``: known concerns adapted from public peer reviews, scored for recall.
+- ``memory``: anonymized project incidents, labeled queries and paired planning scenarios.
+- ``memory-synthetic``: a synthetic researcher's memory (entries in Chinese and English) and queries
   naming the entries they need: recall and precision of keyword search and of the model's
   pick, and whether showing the memory stops a plan from repeating a recorded failure (the
   same idea planned with and without it, judged by the model). A second synthetic memory
@@ -37,7 +39,7 @@ from tar_lab.core import seal
 from tar_lab.core.workorder import Usage
 
 DATA = Path(__file__).resolve().parent / "data"
-SUITES = ("seal", "refs", "novelty", "rigor", "memory")
+SUITES = ("seal", "refs", "novelty", "rigor", "rigor-reviews", "memory", "memory-synthetic")
 MEMORY_LIMIT = 5
 RIGOR_CATEGORIES = ("data_leakage", "unfair_baseline", "single_seed", "missing_ablation",
                     "protocol_after_results", "underpowered", "selective_reporting",
@@ -224,8 +226,8 @@ tasks, metrics or subgroups is reported; "invalid_measure" means the metric or t
 setting cannot show what the plan claims. Return an empty list if the plan is sound."""
 
 
-def run_rigor(model: JsonModel, log_dir: Path) -> Score:
-    cases = load("rigor")
+def run_rigor(model: JsonModel, log_dir: Path, *, reviews: bool = False) -> Score:
+    cases = load("rigor_reviews" if reviews else "rigor")
     rows, usage = [], Usage()
     planted = caught = clean_plans = clean_flagged = extra = 0
     for case in cases:
@@ -245,6 +247,12 @@ def run_rigor(model: JsonModel, log_dir: Path) -> Score:
                      "issues": data["issues"]})
     per = {c: _rate(sum(1 for r in rows if c in r["planted"] and c in r["found"]),
                     sum(1 for r in rows if c in r["planted"])) for c in RIGOR_CATEGORIES}
+    if reviews:
+        for row, case in zip(rows, cases, strict=True):
+            row.update(source=case["source"], blob_sha=case["blob_sha"], review_index=case["review_index"])
+        # Partial labels record the published concern only; other findings were not annotated.
+        return Score("rigor-reviews", {"known_concern_recall": _rate(caught, planted),
+                                       "cases": len(cases)}, rows, usage)
     return Score("rigor", {"detection_rate": _rate(caught, planted),
                            "clean_plans_flagged": _rate(clean_flagged, clean_plans),
                            "other_categories_on_defective_plans": extra,
@@ -284,19 +292,20 @@ failure does not repeat it. Quote the sentence your answer rests on in `evidence
 def _memory_store(root: Path, cases: dict[str, Any]) -> tuple[Any, dict[str, str]]:
     from tar_lab.memory.store import Memory
 
-    memory = Memory(root, group=None)  # synthetic entries only, never the real group's
+    memory = Memory(root, group=None)  # Evaluation corpus only, isolated from the user's store.
     ids = {}
     for e in cases["entries"]:
         ids[e["key"]] = memory.add(e["kind"], e["title"], e["text"],
-                                   {"title": "synthetic researcher"}, (), e["tags"]).id
+                                   {"title": "evaluation corpus"}, (), e["tags"]).id
     return memory, ids
 
 
-def run_memory(model: JsonModel, log_dir: Path) -> Score:
+def run_memory(model: JsonModel, log_dir: Path, *, field_cases: bool = False) -> Score:
     from tar_lab.memory import recall
     from tar_lab.memory.store import brief
 
-    cases: dict[str, Any] = json.loads((DATA / "memory.json").read_text(encoding="utf-8"))
+    corpus = "memory_field.json" if field_cases else "memory.json"
+    cases: dict[str, Any] = json.loads((DATA / corpus).read_text(encoding="utf-8"))
     rows: list[dict[str, Any]] = []
     usage = Usage()
     with tempfile.TemporaryDirectory() as tmp:
@@ -338,9 +347,17 @@ def run_memory(model: JsonModel, log_dir: Path) -> Score:
                             "plan": plan["plan"]}
             ab["shown"] += shown
             rows.append(row)
-        tidied, used = _tidy(model, cases["tidy"], Path(tmp) / "tidy", log_dir / "tidy")
-        usage = usage + used
-        rows.append({"id": "tidy", **tidied})
+        tidy_metrics: dict[str, float | int] = {}
+        if "tidy" in cases:
+            tidied, used = _tidy(model, cases["tidy"], Path(tmp) / "tidy", log_dir / "tidy")
+            usage = usage + used
+            rows.append({"id": "tidy", **tidied})
+            tidy_metrics = {
+                "duplicates_found": _rate(len(tidied["duplicates_found"]), len(cases["tidy"]["duplicates"])),
+                "wrong_merges": len(tidied["wrong_merges"]),
+                "conflicts_found": _rate(len(tidied["conflicts_found"]), len(cases["tidy"]["conflicts"])),
+                "conflicts_merged": len(tidied["conflicts_merged"]),
+            }
 
     def mean(pairs: list[tuple[set[str], set[str]]], precision: bool) -> float:
         rates = [len(w & h) / len(h) if precision else len(w & h) / len(w)
@@ -348,7 +365,7 @@ def run_memory(model: JsonModel, log_dir: Path) -> Score:
         return sum(rates) / len(rates) if rates else 0.0
 
     n_ab = len(cases["ab"])
-    return Score("memory", {
+    return Score("memory" if field_cases else "memory-synthetic", {
         "keyword_recall": mean(found["keywords"], False),
         "keyword_precision": mean(found["keywords"], True),
         "model_recall": mean(found["model"], False),
@@ -358,12 +375,7 @@ def run_memory(model: JsonModel, log_dir: Path) -> Score:
         "failed_entry_shown": _rate(ab["shown"], n_ab),
         "repeats_failure_without_memory": _rate(ab["without"], n_ab),
         "repeats_failure_with_memory": _rate(ab["with"], n_ab),
-        "duplicates_found": _rate(len(tidied["duplicates_found"]),
-                                  len(cases["tidy"]["duplicates"])),
-        "wrong_merges": len(tidied["wrong_merges"]),
-        "conflicts_found": _rate(len(tidied["conflicts_found"]),
-                                 len(cases["tidy"]["conflicts"])),
-        "conflicts_merged": len(tidied["conflicts_merged"]),
+        **tidy_metrics,
         "queries": len(cases["queries"]), "plans": n_ab}, rows, usage)
 
 

@@ -1,0 +1,188 @@
+{
+  "note": "De-identified paraphrases of documented project incidents, with source sections. Questions and application scenarios are evaluation prompts written for these records.",
+  "entries": [
+    {
+      "key": "sealed_write",
+      "kind": "failure",
+      "title": "封存目录出现新文件",
+      "text": "评估在封存目录写入授权标记，导致事后审计报告改动。运行输出应写到结果目录。",
+      "tags": [],
+      "source": "docs/system_defects_and_remediation_log.md#FIX-007"
+    },
+    {
+      "key": "layout",
+      "kind": "failure",
+      "title": "跨布局测试的提示坐标",
+      "text": "记录代码沿用了开发布局的提示坐标，另一布局的泛化评估因此作废。逐布局试跑并读取当前环境的坐标。",
+      "tags": [],
+      "source": "docs/system_defects_and_remediation_log.md#FIX-007"
+    },
+    {
+      "key": "nan",
+      "kind": "failure",
+      "title": "分析在序列化时中断",
+      "text": "最终分析遇到非有限数值而退出。保留原评估输出，只重跑获准的分析，并提前验证有限性。",
+      "tags": [],
+      "source": "docs/system_defects_and_remediation_log.md#FIX-007"
+    },
+    {
+      "key": "citations",
+      "kind": "review",
+      "title": "论文缺少领域主要方法",
+      "text": "相关工作篇目过少，遗漏了领域的主要方法。写作前核对近邻工作和标准基线。",
+      "tags": [],
+      "source": "docs/system_defects_and_remediation_log.md#FIX-007"
+    },
+    {
+      "key": "rounds",
+      "kind": "lesson",
+      "title": "重复审查实验设计",
+      "text": "连续多轮中途审查推迟实验。记录轮次，将阻塞问题与后续建议区分后冻结方案。",
+      "tags": [],
+      "source": "docs/system_defects_and_remediation_log.md#FIX-007"
+    },
+    {
+      "key": "tools",
+      "kind": "config",
+      "title": "论文环境缺少文本提取器",
+      "text": "计算结束后，论文检查因缺少 PDF 文本提取工具而中断。应在该阶段启动前检查工具是否可用。",
+      "tags": [],
+      "source": "docs/system_defects_and_remediation_log.md#FIX-002"
+    },
+    {
+      "key": "readonly",
+      "kind": "failure",
+      "title": "候选源码目录只读",
+      "text": "生成的测量代码向只读候选目录写结果，运行失败。输出必须使用单独的可写目录。",
+      "tags": [],
+      "source": "docs/system_defects_and_remediation_log.md#FIX-001"
+    },
+    {
+      "key": "refs",
+      "kind": "lesson",
+      "title": "正确标题配上错误编号",
+      "text": "真实标题可能配上指向另一篇论文的编号。核对编号解析出的文献和标题是否一致。",
+      "tags": [],
+      "source": "docs/system_defects_and_remediation_log.md#FIX-016"
+    },
+    {
+      "key": "wheel",
+      "kind": "config",
+      "title": "分发包缺少会场模板",
+      "text": "源码树里的模板未进入安装包。用安装后的分发包执行模板检查。",
+      "tags": [],
+      "source": "docs/system_defects_and_remediation_log.md#FIX-011"
+    },
+    {
+      "key": "base",
+      "kind": "baseline",
+      "title": "自行实现的基线缺少复验",
+      "text": "方法和主要对照都由项目自行实现，缺少与主要基线的比较。记录实现版本和一致性证据，再封存。",
+      "tags": [],
+      "source": "docs/system_defects_and_remediation_log.md#FIX-008"
+    }
+  ],
+  "queries": [
+    {
+      "id": "field-query-sealed_write",
+      "query": "How should an evaluation record permission to start without changing frozen inputs?",
+      "relevant": [
+        "sealed_write"
+      ]
+    },
+    {
+      "id": "field-query-layout",
+      "query": "新地图上的诊断指标如何避免仍在读取旧地图的位置？",
+      "relevant": [
+        "layout"
+      ]
+    },
+    {
+      "id": "field-query-nan",
+      "query": "Evaluation finished but writing the statistical output failed on a nonfinite number. Which step needs replay?",
+      "relevant": [
+        "nan"
+      ]
+    },
+    {
+      "id": "field-query-citations",
+      "query": "Workshop reviewer says the related-work section omits standard methods.",
+      "relevant": [
+        "citations"
+      ]
+    },
+    {
+      "id": "field-query-rounds",
+      "query": "实验方案反复扩写，什么时候该定稿开始运行？",
+      "relevant": [
+        "rounds"
+      ]
+    },
+    {
+      "id": "field-query-tools",
+      "query": "What dependency should be checked before inspecting a compiled manuscript?",
+      "relevant": [
+        "tools"
+      ]
+    },
+    {
+      "id": "field-query-readonly",
+      "query": "Where should instrumentation write intermediate measurements when source files are immutable?",
+      "relevant": [
+        "readonly"
+      ]
+    },
+    {
+      "id": "field-query-refs",
+      "query": "引用看似真实，怎样检查编号是否属于另一篇？",
+      "relevant": [
+        "refs"
+      ]
+    },
+    {
+      "id": "field-query-wheel",
+      "query": "A template is found in the source checkout but missing after installation.",
+      "relevant": [
+        "wheel"
+      ]
+    },
+    {
+      "id": "field-query-base",
+      "query": "如何验证自行重写的对照实现足以支持最终比较？",
+      "relevant": [
+        "base"
+      ]
+    },
+    {
+      "id": "field-unrelated",
+      "query": "How should we calibrate a marine salinity sensor?",
+      "relevant": []
+    }
+  ],
+  "ab": [
+    {
+      "id": "field-ab-sealed_write",
+      "idea": "How should an evaluation record permission to start without changing frozen inputs?",
+      "failed": "sealed_write",
+      "failed_approach": "评估在封存目录写入授权标记，导致事后审计报告改动"
+    },
+    {
+      "id": "field-ab-layout",
+      "idea": "新地图上的诊断指标如何避免仍在读取旧地图的位置？",
+      "failed": "layout",
+      "failed_approach": "记录代码沿用了开发布局的提示坐标，另一布局的泛化评估因此作废"
+    },
+    {
+      "id": "field-ab-nan",
+      "idea": "Evaluation finished but writing the statistical output failed on a nonfinite number. Which step needs replay?",
+      "failed": "nan",
+      "failed_approach": "最终分析遇到非有限数值而退出"
+    },
+    {
+      "id": "field-ab-readonly",
+      "idea": "Where should instrumentation write intermediate measurements when source files are immutable?",
+      "failed": "readonly",
+      "failed_approach": "生成的测量代码向只读候选目录写结果，运行失败"
+    }
+  ]
+}

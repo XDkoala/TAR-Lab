@@ -480,7 +480,7 @@ def test_default_transport_uses_ssh_in_batch_mode(tmp_path: Path) -> None:
     assert subprocess.run(["ssh", "-V"], capture_output=True, check=False).returncode == 0
 
 
-def test_with_several_machines_the_first_that_fits_the_budget_is_used(tmp_path: Path) -> None:
+def test_with_several_machines_the_cheapest_that_fits_the_budget_is_used(tmp_path: Path) -> None:
     def two(name: str, budget_left_for: tuple[float, float]) -> Any:
         dear = Host("big", "big", str(tmp_path / name / "r1"), "A100", usd_per_hour=budget_left_for[0],
                     price_note="dear", shutdown_command="true")
@@ -494,14 +494,14 @@ def test_with_several_machines_the_first_that_fits_the_budget_is_used(tmp_path: 
         approve_topic(lab)
         return lab
 
-    # Both fit: the first configured one (the user's preference), not the cheapest.
+    # Both fit: the lower hourly price wins, regardless of configuration order.
     lab = two("a", (0.5, 0.1))
     lab.step()
     [q] = lab.questions().values()
-    assert q.payload["host"] == "big"
+    assert q.payload["host"] == "small"
     # A second remote order while the question is open waits for the same machine.
     lab.step()
-    assert {h["host"] for h in remote_lab.held(lab)} == {"big"} and len(lab.questions()) == 1
+    assert {h["host"] for h in remote_lab.held(lab)} == {"small"} and len(lab.questions()) == 1
     # The first does not fit the budget ($30): the next one that does is asked for.
     lab = two("b", (100.0, 0.1))
     lab.step()
@@ -572,6 +572,31 @@ kill -0 "$id" 2>/dev/null && echo RUNNING; true
 SCANCEL = """#!/bin/bash
 kill -TERM -- -"$1" 2>/dev/null; kill -TERM "$1" 2>/dev/null; true
 """
+
+
+def test_concurrent_resume_launches_one_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    transport = local(host(tmp_path))
+    job = transport.start_job('echo "$TARLAB_RESUME" >> attempts; test "$TARLAB_RESUME" = 1')
+    assert _settled(transport, job)["exit_code"] == 1
+    barrier = Barrier(2)
+    query = transport.job
+
+    def observe(job_id: str, tail: int = 0) -> dict[str, object]:
+        result = query(job_id, tail)
+        barrier.wait(timeout=10)
+        return result
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(2) as pool:
+        patch.setattr(transport, "job", observe)
+        attempts = [pool.submit(transport.resume, job) for _ in range(2)]
+        errors = [future.exception() for future in attempts]
+    assert sum(isinstance(exc, RemoteError) for exc in errors) == 1
+    assert sum(exc is None for exc in errors) == 1
+    assert _settled(transport, job)["resumes"] == 1
+    assert (tmp_path / "remote" / "attempts").read_text().splitlines() == ["0", "1"]
 
 
 def _slurm(tmp_path: Path) -> tuple[Host, Any]:

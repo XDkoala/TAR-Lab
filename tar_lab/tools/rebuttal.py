@@ -28,9 +28,12 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from tar_lab.core import seal
 
 from .paper_check import FAIL, PASS, WARN, Check
 
@@ -83,9 +86,12 @@ def _points(ws: Path) -> tuple[list[dict[str, str]], str]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return [], f"`{POINTS}` is not valid JSON ({exc})"
-    if not isinstance(data, list) or not all(isinstance(p, dict) and str(p.get("id", "")).strip()
+    if not isinstance(data, list) or not data or not all(isinstance(p, dict) and str(p.get("id", "")).strip()
                                              for p in data):
         return [], f"`{POINTS}` must be a list of objects, each with an `id`"
+    ids = [str(p["id"]).strip() for p in data]
+    if len(set(ids)) != len(ids):
+        return [], f"duplicate reviewer point ids in {POINTS}"
     return [{k: str(v) for k, v in p.items()} for p in data], ""
 
 
@@ -97,11 +103,32 @@ def _inside(ws: Path, rel: str) -> Path | None:
 def find_submitted(ws: Path) -> Path | None:
     """The submitted paper's LaTeX directory: a parent project's ``paper/``, else the
     shallowest directory under ``inputs/`` with a ``main.tex``."""
-    parents = sorted((ws / "inputs" / "parents").glob("*/paper/main.tex"))
+    revisions = ws / "inputs" / "revisions"
+    ledger = ws.parent / "ledger.sqlite"
+    if revisions.is_dir() and ledger.is_file():
+        # Only published rounds count, even after a crash between snapshot and ledger writes.
+        db = sqlite3.connect(f"{ledger.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            row = db.execute("SELECT payload FROM events WHERE kind = 'project.revision' "
+                             "ORDER BY seq DESC LIMIT 1").fetchone()
+        finally:
+            db.close()
+        if row:
+            paper = _inside(ws, json.loads(row[0])["submitted"])
+            if paper is None or not (paper / "main.tex").is_file():
+                raise ValueError("the submitted snapshot for the current revision is missing")
+            return paper
+    elif revisions.is_dir():
+        papers = sorted(revisions.glob("*/paper/main.tex"))
+        if papers:
+            return papers[-1].parent
+    parents = sorted((ws / "inputs" / "parents").glob("*/workspace/paper/main.tex"))
+    if not parents:
+        parents = sorted((ws / "inputs" / "parents").glob("*/paper/main.tex"))
     if parents:
         return parents[0].parent
     found = sorted((ws / "inputs").rglob("main.tex"), key=lambda p: (len(p.parts), p))
-    return found[0].parent if found else None
+    return next((p.parent for p in found if not p.is_relative_to(revisions)), None)
 
 
 def _evidence_text(paths: Sequence[Path]) -> str:
@@ -140,8 +167,25 @@ def check(ws: Path, submitted: Path | None = None) -> list[Check]:
     if not response.is_file():
         return [Check("points", PASS, f"{len(points)} points"),
                 Check("response", FAIL, f"`{RESPONSE}` is missing")]
+    checks_for_round = []
+    original = submitted if submitted is not None else find_submitted(ws)
+    before: dict[str, str] | None = None
+    if original is not None and original.parent.parent == ws / "inputs" / "revisions":
+        baseline = original.parent / "results-before.json"
+        if baseline.is_file():
+            before = json.loads(baseline.read_text(encoding="utf-8"))
+            protected = [rel for rel in before if rel.startswith("results/final/")]
+            changed_final = [rel for rel in protected
+                             if seal._sha256(ws / rel) != before[rel]]
+            if changed_final:
+                checks_for_round.append(Check("final", FAIL, "submitted final results changed",
+                                              changed_final))
+        previous = original.parent / response.name
+        if previous.is_file() and previous.read_bytes() == response.read_bytes():
+            checks_for_round.append(Check("round", FAIL, "reply is unchanged from the previous round"))
     answers = parse_response(response.read_text(encoding="utf-8", errors="replace"))
-    submitted = submitted if submitted is not None else find_submitted(ws)
+    submitted = original
+    old_hashes = set(before.values()) if before is not None else set()
     ids = [p["id"].strip() for p in points]
     asks = {p["id"].strip(): p.get("asks", "other").strip().lower() for p in points}
     unanswered = [i for i in ids if i not in answers]
@@ -158,17 +202,22 @@ def check(ws: Path, submitted: Path | None = None) -> list[Check]:
         if asks.get(pid) in NEEDS_EVIDENCE and a.status in ("addressed", "partly") \
                 and not a.evidence:
             evidence.append(f"{pid}: asks for {asks[pid]}, answered {a.status} without Evidence")
-        found = []
+        found: list[Path] = []
         for rel in a.evidence:
             path = _inside(ws, rel)
             if path is None or not path.exists():
                 files.append(f"{pid}: Evidence `{rel}` not found")
             else:
-                found += [path] if path.is_file() else sorted(p for p in path.rglob("*")
-                                                             if p.is_file())
-                if rel.startswith("inputs/"):
+                found.extend(p for p in ([path] if path.is_file() else sorted(path.rglob("*")))
+                             if p.is_file() and p.resolve().is_relative_to(ws))
+                if path.is_relative_to(ws / "inputs"):
                     evidence.append(f"{pid}: Evidence `{rel}` is an earlier result under "
                                     "inputs/, not a supplementary one")
+        if (before is not None and asks.get(pid) in NEEDS_EVIDENCE
+                and a.status in ("addressed", "partly") and a.evidence
+                and not any(p.resolve().is_relative_to(ws / "results" / "supplementary")
+                            and seal._sha256(p) not in old_hashes for p in found)):
+            evidence.append(f"{pid}: supply new results under results/supplementary/")
         for rel in a.changes:
             path = _inside(ws, rel)
             if path is None or not path.is_file():
@@ -210,7 +259,7 @@ def check(ws: Path, submitted: Path | None = None) -> list[Check]:
     if submitted is not None and not (ws / "paper" / "diff.pdf").is_file():
         checks.append(Check("diff", WARN, "no `paper/diff.pdf`: build it with `tarlab tex diff "
                             f"{submitted} paper`"))
-    return checks
+    return checks + checks_for_round
 
 
 def problems(ws: Path, submitted: Path | None = None) -> list[str]:

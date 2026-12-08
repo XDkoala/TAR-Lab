@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import subprocess
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -65,6 +66,26 @@ def _files(ws: Path) -> list[Path]:
     return sorted(found, key=lambda p: (order.get(p.relative_to(ws).parts[0], len(_FIRST)), p))
 
 
+def literature(parent: Project) -> list[dict[str, Any]]:
+    """Bibliographic records returned to the agents, including inherited collections."""
+    rows: list[dict[str, Any]] = []
+    for path in sorted((parent.workspace / PARENTS).glob("*/literature.jsonl")):
+        rows.extend(json.loads(line) for line in path.read_text().splitlines() if line.strip())
+    ledger = Ledger(parent.ledger_path)
+    try:
+        for event in ledger.events():
+            if event.kind == "literature.call":
+                rows.extend(event.payload.get("papers", []))
+    finally:
+        ledger.close()
+    by_key: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        key = row.get("doi") or row.get("arxiv_id") or row.get("title")
+        if key:
+            by_key[str(key).casefold()] = row
+    return list(by_key.values())
+
+
 def inherit(root: Path, parents: Sequence[Path],
             summary: Callable[[Path], str]) -> list[dict[str, Any]]:
     """Copy each parent's summary and readable workspace files into the new project and
@@ -88,6 +109,28 @@ def inherit(root: Path, parents: Sequence[Path],
         target.mkdir(parents=True)
         info = describe(parent.root)
         (target / "summary.md").write_text(summary(parent.root), encoding="utf-8")
+        library = target / "literature.jsonl"
+        papers = literature(parent)
+        library.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n"
+                                   for row in papers), encoding="utf-8")
+        # Bibliographies are small relative to model checkpoints, but often exceed the
+        # generic 1 MiB cut-off. Retain whole files, including grandparents' collections.
+        bibliography = {}
+        for src in sorted(parent.workspace.rglob("*")):
+            if not (src.suffix.lower() in (".bib", ".ris") or src.name.endswith(".csl.json")):
+                continue
+            if not src.is_file() or src.is_symlink() or _secret(src) or any(
+                part in SKIP_DIRS for part in src.relative_to(parent.workspace).parts[:-1]
+            ):
+                continue
+            digest = _sha256(src)
+            if digest in bibliography:
+                continue
+            dest = target / "bibliography" / (digest + "".join(src.suffixes[-1:]))
+            dest.parent.mkdir(exist_ok=True)
+            shutil.copyfile(src, dest)
+            bibliography[digest] = {"file": str(dest.relative_to(target)),
+                                     "source": str(src.relative_to(parent.workspace))}
         copied: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         total = 0
@@ -106,7 +149,8 @@ def inherit(root: Path, parents: Sequence[Path],
             shutil.copyfile(path, dest)
             copied.append({"path": str(rel), "bytes": size, "sha256": _sha256(path)})
             total += size
-        manifest = {"parent": str(parent.root), "title": info["title"],
+        manifest = {"bibliography": bibliography, "literature": {"file": library.name, "papers": len(papers),
+                                  "sha256": _sha256(library)}, "parent": str(parent.root), "title": info["title"],
                     "status": info["status"], "last_seq": info["last_seq"],
                     "inherited": datetime.now(UTC).isoformat(timespec="seconds"),
                     "files": copied, "skipped": skipped}
@@ -128,16 +172,18 @@ def describe(root: Path) -> dict[str, Any]:
         events = ledger.events()
     finally:
         ledger.close()
-    charters = [e for e in events if e.kind in ("project.charter", "project.charter_changed")]
+    charters = [e for e in events if e.kind in ("project.charter", "project.charter_changed", "project.revision")]
     created = [e for e in events if e.kind == "project.created"]
     title = (Charter.from_dict(charters[-1].payload["charter"]).title if charters
              else str(created[-1].payload.get("idea", ""))[:80] if created else "")
-    state = [e.kind for e in events if e.kind in ("project.finished", "project.suspended",
-                                                  "project.resumed")]
+    round_start = max((e.seq for e in events if e.kind == "project.revision"), default=0)
+    state = [e.kind for e in events if e.seq > round_start
+             and e.kind in ("project.finished", "project.suspended", "project.resumed")]
     status = ("intake" if not charters else "finished" if "project.finished" in state else
               "suspended" if state and state[-1] == "project.suspended" else "active")
     derived = [e for e in events if e.kind == "project.derived"]
     return {"root": str(project.root), "title": title, "status": status,
+            "owner": created[0].payload.get("owner", "") if created else "",
             "created": events[0].ts.isoformat(timespec="seconds") if events else "",
             "last_seq": events[-1].seq if events else 0,
             "parents": [p["root"] for p in derived[-1].payload["parents"]] if derived else []}
@@ -209,3 +255,19 @@ def render(nodes: Sequence[dict[str, Any]]) -> str:
         if not n["parents"]:
             show(n, 0, frozenset({n["root"]}))
     return "\n".join(lines) or "No projects."
+
+
+def svg(nodes: Sequence[dict[str, Any]]) -> bytes:
+    """Render a multi-parent project graph, including missing ancestors."""
+    if not shutil.which("dot"):
+        raise ValueError("install Graphviz to render a lineage SVG")
+    names = {node["root"]: f"n{i}" for i, node in enumerate(nodes)}
+    lines = ["digraph projects {", "rankdir=LR;", "node [shape=box];"]
+    for node in nodes:
+        label = json.dumps(node["title"] or node["root"], ensure_ascii=False)
+        lines.append(f'{names[node["root"]]} [label={label}];')
+        for parent in node["parents"]:
+            lines.append(f'{names[parent]} -> {names[node["root"]]};')
+    run = subprocess.run(["dot", "-Tsvg"], input="\n".join([*lines, "}"]).encode(),
+                         capture_output=True, check=True)
+    return run.stdout

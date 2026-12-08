@@ -1,0 +1,282 @@
+[
+  {
+    "id": "peerread-305-1",
+    "plan": "Compare a learned image codec against JPEG without identifying the encoder or how the reference codec was configured.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/305.json",
+    "blob_sha": "88f1290d6cf999b487a2e961072588336a674ab5",
+    "review_index": 1
+  },
+  {
+    "id": "peerread-306-3",
+    "plan": "Supply loss, gradients and parameters to a meta-learner together and attribute performance to all three inputs without testing reduced combinations.",
+    "defects": [
+      "missing_ablation"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/306.json",
+    "blob_sha": "a730d6c13bd47d424ac02870a292e88d0fcc5fe7",
+    "review_index": 3
+  },
+  {
+    "id": "peerread-307-5",
+    "plan": "Claim improved dialogue matching without comparing against an embedding baseline equipped with the bigram and match-type features.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/307.json",
+    "blob_sha": "4a0cba354ee7cb5463c59cb9762771b0f118348b",
+    "review_index": 5
+  },
+  {
+    "id": "peerread-317-3",
+    "plan": "Compare super-resolution performance with previous work using different test sets from the customary shared benchmarks.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/317.json",
+    "blob_sha": "d222513be1d39d7545c145daf9c6e2edab46af00",
+    "review_index": 3
+  },
+  {
+    "id": "peerread-320-1",
+    "plan": "Modify a VGG architecture and credit the performance to that modification without evaluating the original architecture under the same conditions.",
+    "defects": [
+      "missing_ablation"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/320.json",
+    "blob_sha": "4da0f7e2ec5c524d738fd40019af5cf63d434322",
+    "review_index": 1
+  },
+  {
+    "id": "peerread-324-5",
+    "plan": "Evaluate a filter pruning criterion without random pruning or a simple activation-norm pruning reference.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/324.json",
+    "blob_sha": "d6a9c593644931d065ad8c05924ef56ded8fec0d",
+    "review_index": 5
+  },
+  {
+    "id": "peerread-331-6",
+    "plan": "Assess shared-skill transfer against older related methods while leaving out contemporary approaches.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/331.json",
+    "blob_sha": "1151bb9703c62e7f3fe5f5e16f5aeb7cbb659afc",
+    "review_index": 6
+  },
+  {
+    "id": "peerread-338-5",
+    "plan": "Use a comparison of two network architectures to substantiate an explanation of their internal iterative estimation mechanism.",
+    "defects": [
+      "invalid_measure"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/338.json",
+    "blob_sha": "82758b1823ba6bc809ecc95dc84be5051dd76fbb",
+    "review_index": 5
+  },
+  {
+    "id": "peerread-341-2",
+    "plan": "Include gradient flipping in a policy learning system and infer that it is essential without a run removing the flip.",
+    "defects": [
+      "missing_ablation"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/341.json",
+    "blob_sha": "ae8791f21cfd043780867126fbd3d5522caa22fb",
+    "review_index": 2
+  },
+  {
+    "id": "peerread-348-5",
+    "plan": "Extrapolate improvements on small-data vision experiments to large-scale visual recognition without a large-scale experiment.",
+    "defects": [
+      "invalid_measure"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/348.json",
+    "blob_sha": "b7515196afacadf67a2afbaf40f757c9e3c44c14",
+    "review_index": 5
+  },
+  {
+    "id": "peerread-351-3",
+    "plan": "Rank the leading methods by small differences on cross-validation folds although their performance varies substantially across folds.",
+    "defects": [
+      "underpowered"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/351.json",
+    "blob_sha": "d07a981b9b33710482fe6dd5d5cc84ae6e0c2eb9",
+    "review_index": 3
+  },
+  {
+    "id": "peerread-357-6",
+    "plan": "Use average performance on an action video dataset as evidence of modeling temporal structure even when a simple baseline already surpasses the temporal methods.",
+    "defects": [
+      "invalid_measure"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/357.json",
+    "blob_sha": "85785cde3d6ee2252abad22cac2624aba8ca47ab",
+    "review_index": 6
+  },
+  {
+    "id": "peerread-369-6",
+    "plan": "Compare low-precision networks whose layers are processed differently, with no comparison in which all layers are processed on equal terms.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/369.json",
+    "blob_sha": "7fb14e9326531247deaa48512100648c961a5753",
+    "review_index": 6
+  },
+  {
+    "id": "peerread-370-1",
+    "plan": "Compare accuracy for two training procedures without matching their numbers of training epochs.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/370.json",
+    "blob_sha": "7b8effdbc41f60736de368145e6e3eb1dce1b150",
+    "review_index": 1
+  },
+  {
+    "id": "peerread-372-5",
+    "plan": "Evaluate a new memory module against networks without a comparable alternative memory mechanism.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/372.json",
+    "blob_sha": "3017f3f70a3af403de33793043217b25c371103f",
+    "review_index": 5
+  },
+  {
+    "id": "peerread-379-4",
+    "plan": "Benchmark a dynamic batching scheduler without evaluating the alternative of constructing a new graph for each dynamic batch.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/379.json",
+    "blob_sha": "f6226ba9c15a016b9956b4c8cc56d77e571eac94",
+    "review_index": 4
+  },
+  {
+    "id": "peerread-384-3",
+    "plan": "Change attention and answer-boundary prediction together in a reading comprehension system and report only the total improvement.",
+    "defects": [
+      "missing_ablation"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/384.json",
+    "blob_sha": "c4e8f57361b346ceb9b6d6801c29bea40e98a343",
+    "review_index": 3
+  },
+  {
+    "id": "peerread-389-3",
+    "plan": "Evaluate against a reimplemented waveform baseline that underperforms an older recurrent baseline, then infer superiority to the original waveform model.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/389.json",
+    "blob_sha": "2a4a35608f97a99412a13e3a96293cafe49d9840",
+    "review_index": 3
+  },
+  {
+    "id": "peerread-391-4",
+    "plan": "Claim relative merit for a pruning method without a head-to-head comparison to closely related established pruning approaches.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/391.json",
+    "blob_sha": "9f684704631003f18ef8f602725e025444c82c3a",
+    "review_index": 4
+  },
+  {
+    "id": "peerread-392-5",
+    "plan": "Compare an image codec to an incomplete implementation of the published competitor and omit a second competitive learned codec.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/392.json",
+    "blob_sha": "200a0df5c415366afd5af857b32baaf33f1ab84f",
+    "review_index": 5
+  },
+  {
+    "id": "peerread-395-4",
+    "plan": "Characterize timings against generic inference software as a comparison to a reference hand-optimized for this hardware and model.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/395.json",
+    "blob_sha": "576054d195273c32940c138fb1f5eb1f717c0a9b",
+    "review_index": 4
+  },
+  {
+    "id": "peerread-397-5",
+    "plan": "Evaluate a latent generative model with both a flexible prior and a powerful decoder without isolating what the prior adds.",
+    "defects": [
+      "missing_ablation"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/397.json",
+    "blob_sha": "3c138bda500fcb31c57beff5e91c59ace77e5215",
+    "review_index": 5
+  },
+  {
+    "id": "peerread-401-3",
+    "plan": "Use a baseline optimizer without reporting how its learning rate or momentum were selected and claim a benefit for the proposed optimizer.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/401.json",
+    "blob_sha": "0101b5da3cb64c330d71077dd33fc2167ba0c190",
+    "review_index": 3
+  },
+  {
+    "id": "peerread-403-3",
+    "plan": "Demonstrate a memory-access improvement only against a simplified version of the competing memory architecture.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/403.json",
+    "blob_sha": "3af71c8987386001a239dcdfa366242fec8df617",
+    "review_index": 3
+  },
+  {
+    "id": "peerread-404-5",
+    "plan": "Compare a sequence model for language modeling while omitting a closely related convolutional sequence baseline.",
+    "defects": [
+      "unfair_baseline"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/404.json",
+    "blob_sha": "11afff31fdd72b4c70e920e240aa12666057d34c",
+    "review_index": 5
+  },
+  {
+    "id": "peerread-405-5",
+    "plan": "Attribute tolerance to skipping video frames to a new model component without testing whether an earlier predictor already has that property.",
+    "defects": [
+      "missing_ablation"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/405.json",
+    "blob_sha": "2c4df35df3ca985a41bee2bc5b1094f0abcb8e17",
+    "review_index": 5
+  },
+  {
+    "id": "peerread-406-4",
+    "plan": "Present a policy gradient system with a value baseline without reporting performance after removing that baseline.",
+    "defects": [
+      "missing_ablation"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/406.json",
+    "blob_sha": "e028fc6e65089055dbdc33d79eca37f53d655f56",
+    "review_index": 4
+  },
+  {
+    "id": "peerread-415-4",
+    "plan": "Draw conclusions from modest performance differences on strong baselines without resolving whether run-to-run noise explains them.",
+    "defects": [
+      "underpowered"
+    ],
+    "source": "https://github.com/allenai/PeerRead/blob/master/data/iclr_2017/train/reviews/415.json",
+    "blob_sha": "09d82145fed163d84f6ddd0f5fd64c415a74cc02",
+    "review_index": 4
+  }
+]

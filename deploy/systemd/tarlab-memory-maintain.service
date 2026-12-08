@@ -1,0 +1,8 @@
+[Unit]
+Description=Exchange TAR-Lab group entries and prepare memory review drafts
+
+[Service]
+Type=oneshot
+UMask=0007
+EnvironmentFile=%h/.config/tar-lab/memory-maintenance.env
+ExecStart=/usr/bin/env tarlab memory maintain --exchange ${TARLAB_MEMORY_EXCHANGE} --tidy

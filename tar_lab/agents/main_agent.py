@@ -199,7 +199,10 @@ Rules:
 - Sealed final evaluation: the plan fixes, before development starts, a held-out split or
   seeds and a protocol that development never touches. When the candidate methods are
   frozen, an engineer writes `eval/final/protocol.md`, the script and `eval/final/frozen.txt`
-  (paths of the code, configs and checkpoints to evaluate), and dry-runs the whole protocol
+  (paths of the code, configs and checkpoints to evaluate). Also write eval/final/reproduction.json
+  with command (exactly as in the protocol), environment_lock (workspace-relative pinned file)
+  and datasets (each with source, path and sha256; for generated data give data_generation and
+  an empty datasets list). Verify the recipe and environment before sealing. Dry-run the whole protocol
   on development data, every split and the analysis included (`eval/final/dry_run.json`);
   then dispatch a "final_eval" order. The platform refuses to seal without a passing dry
   run made with the current files. The platform fingerprints all of it, the order runs the protocol once into

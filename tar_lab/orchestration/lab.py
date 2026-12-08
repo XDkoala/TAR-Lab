@@ -46,13 +46,13 @@ from tar_lab.i18n import pick
 from tar_lab.integrations.ai_scientist.task import task_problems
 from tar_lab.integrations.cli_agents.process import quota_error
 from tar_lab.memory import recall
-from tar_lab.memory.store import Memory, profile_brief
+from tar_lab.memory.store import SCOPES, Memory, profile_brief
 from tar_lab.memory.store import brief as memory_brief
 from tar_lab.remote.config import Host
 from tar_lab.remote.transport import Transport
 from tar_lab.tools import rebuttal
 
-from . import remote_lab
+from . import remote_lab, repro
 from .kernel import Kernel
 from .lineage import RULES as PARENT_RULES
 from .notify import ConsoleNotifier, NotificationError, Notifier
@@ -91,7 +91,7 @@ def _model_of(agent: MainAgent) -> str:
 
 
 LabStatus = Literal["intake", "working", "busy", "waiting", "error", "finished", "suspended"]
-WAKE = frozenset({"project.charter", "project.resumed", "order.finished", "order.cancelled",
+WAKE = frozenset({"project.revision", "project.charter", "project.resumed", "order.finished", "order.cancelled",
                   "user.reply", "user.message", "order.over_budget", "lab.idle",
                   "lab.deadline", "lab.question_held", "lab.budget", "lab.order_rejected",
                   "lab.human_review_answer", "lab.charter_proposal_answer"})
@@ -244,25 +244,26 @@ class Lab:
         return [e for e in self.ledger.events() if not kinds or e.kind in kinds]
 
     def charter(self) -> Charter | None:
-        events = self._events("project.charter", "project.charter_changed")
+        events = self._events("project.charter", "project.charter_changed", "project.revision")
         return Charter.from_dict(events[-1].payload["charter"]) if events else None
 
     def status(self) -> LabStatus | None:
         """Terminal or blocked states; ``None`` while the project is active."""
         events = self._events("project.charter", "project.finished", "project.suspended",
-                              "project.resumed")
+                              "project.resumed", "project.revision")
         if not events:
             return "intake"
         last = events[-1].kind
-        if any(e.kind == "project.finished" for e in events):
+        if self._last_seq("project.finished") > self._last_seq("project.revision"):
             return "finished"
         return "suspended" if last == "project.suspended" else None
 
     def questions(self) -> dict[str, Event]:
         """Open questions by id."""
         answered = {e.payload["qid"] for e in self._events("user.reply")}
+        since = self._last_seq("project.revision")
         return {e.payload["qid"]: e for e in self._events("user.question")
-                if e.payload["qid"] not in answered}
+                if e.seq > since and e.payload["qid"] not in answered}
 
     # ---- intake and user actions --------------------------------------------------------
 
@@ -305,7 +306,9 @@ class Lab:
         if last is None or (idea and (last["idea"], last.get("entry", "idea"),
                                       last.get("inputs", [])) != (idea, entry, list(inputs))):
             self.ledger.append("project.created", None,
-                               {"idea": idea, "entry": entry, "inputs": list(inputs)})
+                               {"idea": idea, "entry": entry, "inputs": list(inputs),
+                                "owner": last.get("owner", "") if last else
+                                         self.memory.user if self.memory else ""})
 
     def derive(self, parents: Sequence[Mapping[str, Any]]) -> None:
         """Record the projects this one continues (``lineage.inherit``'s records); a repeat
@@ -625,7 +628,7 @@ class Lab:
         if self._timers(charter) == "suspended":
             return "suspended"
         decisions = self._events("pi.decision")
-        if decisions:
+        if decisions and decisions[-1].seq > self._last_seq("project.revision"):
             self._apply(decisions[-1], charter)
             if (status := self.status()) is not None:
                 return status
@@ -684,7 +687,8 @@ class Lab:
             self.memory.note_use(ids, what, root, how=how,
                                  title=charter.title if charter else root.name)
 
-    def _record_drafts(self, drafts: list[dict[str, Any]], seq: int | None) -> list[str]:
+    def _record_drafts(self, drafts: list[dict[str, Any]], seq: int | None,
+                       writer: str = "") -> list[str]:
         """Drafts wait for the user. One may overturn only an entry this project's agents
         were shown; any other id is dropped from it."""
         start = len([d for e in self._events("memory.drafted") for d in e.payload["drafts"]])
@@ -692,7 +696,7 @@ class Lab:
         items = []
         for i, d in enumerate(drafts, 1):
             target = str(d.get("overturns", "")).strip("[] ")
-            items.append({"draft_id": f"d{start + i}", **d,
+            items.append({"draft_id": f"d{start + i}", **d, "written_by": writer or "main agent",
                           "overturns": target if target in shown else ""})
         self.ledger.append("memory.drafted", None, {"decision_seq": seq, "drafts": items})
         return [d["draft_id"] for d in items]
@@ -704,11 +708,18 @@ class Lab:
         if charter is None:
             raise RuntimeError("the project has no charter")
         n = len(self._events("memory.drafted")) + 1
+        decisions = [f"event:{e.seq} {e.kind} "
+                     + compact(e.payload.get("reason") or e.payload.get("changes") or e.payload.get("point", ""))
+                     for e in self._events("user.override", "project.charter_changed")
+                     if e.payload.get("by") != "main_agent"]
+        context = self.context(charter)
+        if decisions:
+            context += "\nUser decisions to cite by event:<number> in evidence:\n" + "\n".join(decisions)
         (drafts, usage), model = self._call_main(lambda a: a.draft_memories(
-            self.context(charter), self.kernel.project.root / "pi" / f"memory-{n:03d}"))
+            context, self.kernel.project.root / "pi" / f"memory-{n:03d}"))
         self.ledger.append("pi.memory", None, {"usage": asdict(usage), "model": model,
                                                "count": len(drafts)})
-        return self._record_drafts(drafts, None)
+        return self._record_drafts(drafts, None, model)
 
     def _memory_titles(self, ids: Sequence[str]) -> list[str]:
         """One short line per entry (kind, title, stale or not), so the main agent can say
@@ -754,13 +765,17 @@ class Lab:
             draft["kind"], draft["title"], draft["text"],
             {"title": charter.title if charter else "", "root": str(root),
              "ledger": str(self.ledger.path)},
-            self._sources(draft.get("evidence", [])), draft.get("tags", []), scope=scope)
+            self._sources(draft.get("evidence", [])), draft.get("tags", []), scope=scope,
+            written_by=str(draft.get("written_by") or "main agent"))
         overturned = ""
         if (target := draft.get("overturns")):
             try:
-                overturned = self.memory.retire(
-                    target, f"{entry.title} ({charter.title if charter else root.name})",
-                    by_entry=entry.id).id
+                old_entry = self.memory.get(target)
+                share_details = SCOPES.index(entry.scope) >= SCOPES.index(old_entry.scope)
+                reason = (f"{entry.title} ({charter.title if charter else root.name})"
+                          if share_details else "Superseded by a result with restricted visibility.")
+                overturned = self.memory.retire(target, reason,
+                                                by_entry=entry.id if share_details else "").id
             except (KeyError, ValueError):
                 pass  # deleted (or broken) since the draft was written
         self.ledger.append("memory.accepted", None, {
@@ -782,6 +797,13 @@ class Lab:
         out: list[dict[str, Any]] = []
         for item in evidence:
             item = str(item).strip()
+            if match := re.fullmatch(r"event:(\d+)", item):
+                seq = int(match[1])
+                event = next((e for e in self._events("user.override", "project.charter_changed")
+                              if e.seq == seq), None)
+                if event:
+                    out.append({"event_seqs": [seq], "kind": event.kind})
+                    continue
             if item in orders:
                 seqs = [e.seq for e in self.ledger.events(item)
                         if e.kind in ("order.created", "order.finished")]
@@ -1035,7 +1057,8 @@ class Lab:
 
     def _pause_requested(self) -> bool:
         return self._last_seq("project.pause_requested") > max(
-            self._last_seq("project.resumed"), self._last_seq("project.suspended"))
+            self._last_seq("project.resumed"), self._last_seq("project.suspended"),
+            self._last_seq("project.revision"))
 
     def _needs_decision(self) -> bool:
         since = self._last_seq("pi.decision")
@@ -1061,11 +1084,11 @@ class Lab:
                    for e in self._events("order.finished"))
 
     def _elapsed_hours(self) -> float:
-        start = self._events("project.charter")[0].ts
+        start = self._events("project.charter", "project.revision")[-1].ts
         return (self.clock() - start).total_seconds() / 3600
 
     def _check_deadline(self, charter: Charter) -> None:
-        if self._elapsed_hours() >= charter.deadline_hours and not self._events("lab.deadline"):
+        if self._elapsed_hours() >= charter.deadline_hours and self._last_seq("lab.deadline") <= self._last_seq("project.revision"):
             self.ledger.append("lab.deadline", None, {"deadline_hours": charter.deadline_hours})
             self._notify("Deadline reached",
                                  f"{charter.title}: the main agent must now wrap up.")
@@ -1223,14 +1246,20 @@ class Lab:
             "pi.message", "project.charter_changed", "lab.cancel_applied", "memory.drafted",
             "lab.charter_proposal", "memory.used")}
         if ev.seq not in applied:
-            self._apply_once(ev.seq, decision, charter)
+            self._apply_once(ev.seq, decision, charter, ev.payload.get("model", ""))
             charter = self.charter() or charter
         if decision.finish:
             if charter.entry == "review" and self._reply_held(ev.seq):
                 return
             if self._finish_confirmed(ev.seq, decision, charter) \
-                    and not self._events("project.finished"):
-                self.ledger.append("project.finished", None, {"summary": decision.final_summary})
+                    and self._last_seq("project.finished") <= self._last_seq("project.revision"):
+                try:
+                    package = repro.pack_on_finish(self.kernel.project, ev.seq)
+                except (OSError, ValueError) as exc:
+                    self._suspend(f"Could not export the reproduction package: {exc}")
+                    return
+                self.ledger.append("project.finished", None, {"summary": decision.final_summary,
+                                    **({"reproduction_package": package} if package else {})})
                 self._notify(f"Project finished: {charter.title}",
                                      decision.final_summary)
             return
@@ -1566,7 +1595,7 @@ class Lab:
         if not problems:
             return False
         held = [e for e in self._events("lab.question_held")
-                if e.payload.get("point") == "review_response"]
+                if e.payload.get("point") == "review_response" and e.seq > self._last_seq("project.revision")]
         if any(e.payload["qid"] == f"q{seq}-finish" for e in held):
             return True
         if len(held) >= MAX_APPROVAL_HOLDS:
@@ -1637,7 +1666,9 @@ class Lab:
                 problems.append("No Undermind deep search has been run: the novelty of the "
                                 "recommended topic needs one on its closest prior work "
                                 "(researcher or reviewer order).")
-        held = [e for e in self._events("lab.question_held") if e.payload.get("point") == point]
+        since = self._last_seq("project.revision")
+        held = [e for e in self._events("lab.question_held")
+                if e.seq > since and e.payload.get("point") == point]
         if problems and len(held) < MAX_APPROVAL_HOLDS:
             self.ledger.append("lab.question_held", None,
                                {"qid": payload["qid"], "point": point, "problems": problems})
@@ -1694,9 +1725,10 @@ class Lab:
         since, and any review of their own input has been answered."""
         if self._human_pending(point):
             return False
-        asked = [e for e in self._events("user.question") if e.payload.get("point") == point]
+        since = self._last_seq("project.revision") if point != "topic" else 0
+        asked = [e for e in self._events("user.question") if e.payload.get("point") == point and e.seq > since]
         submitted = [e for e in self._events("lab.human_input")
-                     if e.payload["point"] == point and e.payload.get("source") == "submission"]
+                     if e.payload["point"] == point and e.payload.get("source") == "submission" and e.seq > since]
         if submitted and (not asked or submitted[-1].seq > asked[-1].seq):
             return True
         if not asked:
@@ -1708,7 +1740,9 @@ class Lab:
 
     def _human_pending(self, point: str) -> bool:
         answered = {e.payload["qid"] for e in self._events("lab.human_review_answer")}
-        return any(e.payload["point"] == point and f"h{e.seq}-reviewer-adopt" not in answered
+        since = self._last_seq("project.revision")
+        return any(e.seq > since and e.payload["point"] == point
+                   and f"h{e.seq}-reviewer-adopt" not in answered
                    for e in self._events("lab.human_input"))
 
     def submit_document(self, point: str, path: Path, note: str = "") -> Event:
@@ -1825,7 +1859,7 @@ class Lab:
                         "Undermind is out of quota or unreachable")
         return None
 
-    def _apply_once(self, seq: int, decision: Decision, charter: Charter) -> None:
+    def _apply_once(self, seq: int, decision: Decision, charter: Charter, model: str) -> None:
         """Side effects that must happen once per decision, marked by ``decision_seq``."""
         if decision.message_to_user.strip():
             self.ledger.append("pi.message", None,
@@ -1839,7 +1873,7 @@ class Lab:
                                {"decision_seq": seq, "cancelled": cancelled,
                                 "requested": list(decision.cancel_orders)})
         if decision.memories:
-            self._record_drafts(list(decision.memories), seq)
+            self._record_drafts(list(decision.memories), seq, model)
         if decision.memory_used:
             shown = self._shown_memory()
             uses: list[dict[str, Any]] = [{
@@ -1875,6 +1909,12 @@ class Lab:
             *self._gate_lines(charter),
             "## Work orders",
         ]
+        revisions = self._events("project.revision")
+        if revisions:
+            path = revisions[-1].payload["inputs"]
+            lines += ["## Current review round", (f"Read {path}/reviews.md and {path}/paper. "
+                      "Write fresh review_points.json and review_response.md under reports/. "
+                      "Keep previous sealed results intact. Put new results in results/supplementary/.")]
         for oid, s in self.ledger.orders().items():
             lines.append(f"- {oid} [{s.order.role}/{s.order.executor}] status={s.status} "
                          f"attempts={s.attempts} "

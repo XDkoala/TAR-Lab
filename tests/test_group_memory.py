@@ -152,14 +152,14 @@ def test_briefing_keeps_only_statements_that_name_given_entries(tmp_path: Path) 
     mine = add(ann, "ann 自己的草稿想法")  # private: bo's briefing must not see it
     ann.retire(base, "换了新版本环境")
     model = Writer({
-        "abandoned": [{"text": "扩散世界模型显存不够，已放弃。", "ids": [f"[{failed}]"]},
+        "abandoned": [{"text": "扩散世界模型在 8 GB 上训不动", "ids": [f"[{failed}]"]},
                       {"text": "Transformer 世界模型也不行。", "ids": []},
-                      {"text": "别人说过不行。", "ids": ["m00000000"]}],
-        "reusable": [{"text": "MiniGrid 配置可以复用，但已过时。", "ids": [base, base]}]})
+                      {"text": "别人说过不行。", "ids": [failed]}],
+        "reusable": [{"text": "MiniGrid 基线配置", "ids": [base, base]}]})
     pack = onboard.write(model, bo, "轻量世界模型", log_dir=tmp_path / "log")
     assert mine not in "".join(model.prompts)
     assert "relevant because: on this direction" in model.prompts[-1]
-    assert f"- 扩散世界模型显存不够，已放弃。 [{failed}]" in pack.text
+    assert f"- 扩散世界模型在 8 GB 上训不动 [{failed}]" in pack.text
     assert f"[{base}]" in pack.text and "Transformer" not in pack.text
     assert "别人说过" not in pack.text and pack.dropped == 2
     assert "## 放弃过的方向和原因" in pack.text and "## 做过什么" not in pack.text
