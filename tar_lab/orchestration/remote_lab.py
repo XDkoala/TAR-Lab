@@ -45,13 +45,28 @@ def remote_lease(lab: Lab) -> Mapping[str, Any] | None:
               if lease["lease"]["provider"] == "remote"]
     return leases[-1] if leases else None
 
-def remote_host(lab: Lab) -> Host | None:
-    """The host of the open lease, else the first configured one."""
+def remote_host(lab: Lab, left: float | None = None) -> Host | None:
+    """The machine remote work goes to: the one that is running (an open lease), else the
+    one the user was asked to start, else the first configured machine whose worst case
+    (price x time cap) fits ``left``, the budget that remains. The order in ``remote.toml``
+    is the user's order of preference. When none fits, the one with the smallest worst case
+    is returned, for the caller to refuse with its numbers."""
     hosts = lab.remote_hosts or {}
     lease = remote_lease(lab)
     if lease is not None and (name := lease["lease"]["meta"]["host"]) in hosts:
         return hosts[name]
-    return next(iter(hosts.values()), None)
+    asked = next((q.payload.get("host") for q in lab.questions().values()
+                  if q.payload.get("purpose") == "remote_start"), None)
+    if isinstance(asked, str) and asked in hosts:
+        return hosts[asked]
+    if left is None:
+        return next(iter(hosts.values()), None)
+
+    def worst(h: Host) -> float:
+        return h.marginal_usd_per_hour * h.max_hours
+
+    return next((h for h in hosts.values() if worst(h) <= left),
+                min(hosts.values(), key=worst, default=None))
 
 def held(lab: Lab) -> list[dict[str, Any]]:
     released = {e.payload["order_id"] for e in lab._events("remote.released")}
@@ -65,7 +80,8 @@ def remote_lines(lab: Lab) -> list[str]:
         return []
     lease = remote_lease(lab)
     lines = [("## Remote GPU machines (set `compute` to \"remote\" on engineer or "
-             "final_eval orders that need one)")]
+             "final_eval orders that need one; the platform uses the running machine, else "
+             "the first below whose worst-case cost fits the remaining budget)")]
     for h in hosts.values():
         price = h.price_note or "price not configured"
         state = ("RUNNING (lease open)" if lease and lease["lease"]["meta"]["host"] == h.name
@@ -83,18 +99,21 @@ def remote_lines(lab: Lab) -> list[str]:
 
 def remote_order(lab: Lab, oid: str, o: Mapping[str, Any], minutes: float, kind: str,
                   charter: Charter) -> None:
-    host = remote_host(lab)
+    left = charter.budget_usd - lab.spend().usd
+    host = remote_host(lab, left)
     if host is None:
         return lab._reject(oid, "no remote machine is configured (remote.toml); run it "
                                  "on this machine or change the plan")
     if remote_lease(lab) is not None:
         return dispatch_remote(lab, oid, o, minutes, kind, host, charter)
     worst = host.marginal_usd_per_hour * host.max_hours
-    left = charter.budget_usd - lab.spend().usd
     if worst > left:
+        others = len(lab.remote_hosts or {}) - 1
         return lab._reject(oid, f"starting {host.name} could cost up to ${worst:.2f} "
                                  f"({host.max_hours:g} h at {host.price_note}), more than "
-                                 f"the ${left:.2f} left in the budget")
+                                 f"the ${left:.2f} left in the budget"
+                                 + (f"; the other {others} configured machines would cost "
+                                    "at least as much" if others > 0 else ""))
     lab.ledger.append("remote.held", oid, {"order_id": oid, "order": dict(o),
                                             "minutes": minutes, "kind": kind,
                                             "host": host.name})

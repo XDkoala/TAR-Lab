@@ -479,6 +479,25 @@ def build_parser() -> argparse.ArgumentParser:
     new.add_argument("--parent", action="append", default=[], type=Path,
                      help="an earlier project this one continues: its reports, code and "
                           "small results are inherited read-only (repeatable)")
+    rep = groups.add_parser("repro", help="a reproducibility package: the workspace with "
+                                          "hashes, the sealed evaluation's record, and a "
+                                          "rerun that compares the final numbers"
+                            ).add_subparsers(dest="command", required=True)
+    rep_pack = rep.add_parser("pack", help="write the package for a project")
+    rep_pack.add_argument("project", type=Path)
+    rep_pack.add_argument("out", type=Path, help="a new directory outside the project")
+    rep_pack.add_argument("--max-file-mb", type=float, default=100,
+                          help="larger files are named with their hashes, not copied")
+    rep.add_parser("verify", help="compare a package's files with its manifest"
+                   ).add_argument("pack", type=Path)
+    rep_rerun = rep.add_parser("rerun", help="run a command from the packaged protocol in a "
+                                             "copy and compare results/final")
+    rep_rerun.add_argument("pack", type=Path)
+    rep_rerun.add_argument("workdir", type=Path, help="a new directory to run in")
+    rep_rerun.add_argument("--command", required=True,
+                           help="the command, copied from eval/final/protocol.md")
+    rep_rerun.add_argument("--rtol", type=float, default=1e-6)
+    rep_rerun.add_argument("--timeout", type=float, help="seconds")
     lin = groups.add_parser("lineage", help="which projects continue which: the projects in "
                                             "the given directories and their ancestors")
     lin.add_argument("paths", type=Path, nargs="+",
@@ -576,6 +595,19 @@ def build_parser() -> argparse.ArgumentParser:
     ev_trust.add_argument("--only", action="append",
                           choices=["seal", "refs", "novelty", "rigor", "memory"])
     ev_trust.add_argument("--out", type=Path, help="write the full results as JSON")
+    ev_review = ev.add_parser("review", help="compare the model's paper reviews with a "
+                                             "venue's human reviewers (public OpenReview "
+                                             "scores); you supply the papers' texts")
+    ev_review.add_argument("--venue", required=True, help="as in `tarlab venue list`, e.g. ICLR")
+    ev_review.add_argument("--year", type=int, action="append",
+                           help="years to try, first usable wins (default: the last three)")
+    ev_review.add_argument("--n", type=int, default=20, help="papers, half accepted")
+    ev_review.add_argument("--seed", type=int, default=0)
+    ev_review.add_argument("--papers", type=Path,
+                           help="directory with <OpenReview id>.pdf/.txt/.md; without it the "
+                                "sampled papers are listed for you to fetch")
+    ev_review.add_argument("--out", type=Path, help="write the full results as JSON")
+    ev_review.add_argument("--offline", action="store_true", help="cached venue data only")
     run = groups.add_parser("run", help="run a project until it finishes or is suspended")
     run.add_argument("project", type=Path)
     run.add_argument("--poll", type=float, default=30.0, help="seconds between checks")
@@ -607,6 +639,12 @@ def build_parser() -> argparse.ArgumentParser:
     tex_build = tex.add_parser("build", help="compile a paper directory to PDF")
     tex_build.add_argument("paper_dir", type=Path)
     tex_build.add_argument("--main", default="main.tex")
+    tex_diff = tex.add_parser("diff", help="a marked-up comparison of two versions of a paper "
+                                           "(latexdiff), compiled in the new version's "
+                                           "directory as diff.pdf")
+    tex_diff.add_argument("old_dir", type=Path)
+    tex_diff.add_argument("new_dir", type=Path)
+    tex_diff.add_argument("--main", default="main.tex")
     tex_check = tex.add_parser(
         "check", help="pre-submission check: clean-copy build, log, fonts, pages, "
         "bibliography, optional anonymity; exit 1 on any FAIL")
@@ -881,6 +919,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("\n".join(f"- {p}" for p in problems) if problems else "Ready to seal.")
         return 1 if problems else 0
     if args.group == "tex":
+        if args.command == "diff":
+            from .tools import tex as tex_tools
+
+            made = tex_tools.diff(args.old_dir, args.new_dir, args.main)
+            if made.pdf is None:
+                print(f"No comparison built (exit {made.returncode}); see {made.log}",
+                      file=sys.stderr)
+                return 1
+            print(f"Comparison: {made.pdf}")
+            return 0
         if args.command == "check":
             from .tools.paper_check import check_paper
 
@@ -980,6 +1028,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print("Sent.")
         return 0
+    if args.group == "repro":
+        from .orchestration import repro
+
+        try:
+            if args.command == "pack":
+                packed = repro.pack(args.project, args.out, max_file_mb=args.max_file_mb)
+                print(f"Packed {len(packed['files'])} files into {args.out} "
+                      f"({len(packed['left_out'])} left out, listed in REPRODUCE.md).")
+                if not packed["sealed_final_evaluations"]:
+                    print("note: the ledger records no sealed final evaluation.")
+                return 0
+            if args.command == "verify":
+                verified = repro.verify(args.pack)
+                for kind in ("missing", "changed", "extra"):
+                    for path in verified[kind]:
+                        print(f"{kind}: {path}")
+                print(f"{verified['files']} files listed; "
+                      + ("all match." if verified["ok"] else "the package does NOT match."))
+                return 0 if verified["ok"] else 1
+            redone = repro.rerun(args.pack, args.workdir, args.command, rtol=args.rtol,
+                                 timeout=args.timeout)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        for d in redone["differences"][:50]:
+            print(f"differs: {d['file']} {d['key']}: {d['original']} -> {d['rerun']}")
+        for key in ("files_that_differ_but_are_not_json", "missing_in_rerun", "new_in_rerun",
+                    "sealed_files_changed_by_the_rerun"):
+            for path in redone[key]:
+                print(f"{key.replace('_', ' ')}: {path}")
+        print(f"exit {redone['returncode']}, {redone['numbers_compared']} numbers compared, "
+              f"{len(redone['differences'])} differ; log {redone['log']}")
+        print("The final numbers are reproduced." if redone["match"] and not redone["returncode"]
+              else "NOT reproduced.")
+        return 0 if redone["match"] and not redone["returncode"] else 1
     if args.group == "lineage":
         from .orchestration import lineage
 
@@ -1250,9 +1333,54 @@ def _remote_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _eval_review(args: argparse.Namespace) -> int:
+    from .evals import review
+    from .tools import calibration, venues
+    from .tools.datacache import DataUnavailable
+
+    entry = venues.catalog(offline=args.offline).find(args.venue)
+    if entry is None or not entry.paperlists:
+        print(f"No public review scores are known for {args.venue!r}.", file=sys.stderr)
+        return 1
+    now = datetime.now(UTC).year
+    try:
+        papers, source, _ = calibration.latest(
+            entry.paperlists, args.year or [now, now - 1, now - 2], offline=args.offline)
+    except DataUnavailable as exc:
+        print(f"No usable review data: {exc}", file=sys.stderr)
+        return 1
+    chosen = review.sample(papers, args.n, args.seed)
+    label = f"{entry.name} {source['year']}"
+    if args.papers is None:
+        print(f"{len(chosen)} papers sampled from {label} (seed {args.seed}). Put each one's "
+              "text in a directory as <id>.pdf, .txt or .md and pass it with --papers:")
+        for p in chosen:
+            print(f"{p.id}\t{p.outcome}\thttps://openreview.net/pdf?id={p.id}\t{p.title[:80]}")
+        return 0
+    summary = calibration.summarize(papers)
+    executors = _executors()
+    model = cast(review.JsonModel, executors[_main_executor(executors)])
+    with tempfile.TemporaryDirectory() as tmp:
+        score = review.run_review(model, chosen, args.papers, venue=label,
+                                  scale=summary["scale"], threshold=summary["threshold_band"],
+                                  log_dir=Path(tmp))
+    print(score.line())
+    for row in score.cases:
+        if "skipped" in row:
+            print(f"skipped {row['id']}: {row['skipped']}", file=sys.stderr)
+    print("Accepted papers' public PDFs are camera-ready versions, revised after the reviews; "
+          "read these numbers as an upper bound on a small sample.")
+    if args.out:
+        args.out.write_text(json.dumps({**score.to_dict(), "source": source},
+                                       ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0
+
+
 def _eval_command(args: argparse.Namespace) -> int:
     from .evals import trust
 
+    if args.command == "review":
+        return _eval_review(args)
     suites = args.only or list(trust.SUITES)
     scores = []
     for suite in suites:

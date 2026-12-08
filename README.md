@@ -180,11 +180,14 @@ tarlab status projects/<项目> --json
 - **延续以前的项目**：`tarlab new <目录> "<说明>" --parent <旧项目目录>`（可以写多个，也可以和 `--from` 一起用，比如拿着审稿意见接着原来的项目改：`--from review --input 审稿意见.txt --parent <原项目>`）。
   - 继承什么：旧项目的摘要（立项书、怎么结束的、每张工单的结果、它的记忆条目），以及工作区里可读的小文件（报告、代码、配置、论文源文件、小的结果文件），放在新项目的 `workspace/inputs/parents/<名字>/` 下，只读。每个文件的哈希记在 `manifest.json` 里，没复制的文件和原因也列在里面：超过 1 MB 的（数据、检查点）、可能含密钥的、旧项目自己继承来的。
   - 怎么用：要用的代码和配置复制到新项目自己的目录里再改。旧项目的数字是“以前的结果”，不是这个项目的结果：只能注明出处后引用；数据、划分、指标、种子和代码版本都相同才能和新数字直接比较，否则在新项目里重跑。这几条写给了主 Agent 和每张工单。
+  - 回复审稿意见时，`tarlab tex diff <投稿版论文目录> <修改后的论文目录>` 用 latexdiff 生成标出增删的对照稿（`diff.pdf`，放在修改后的目录里，不改动论文本身）；需要 TeX Live 和 Perl。主 Agent 在审稿意见入口下会安排写作者生成它。
   - 新项目的账本记下它延续自哪些项目，AI 使用声明里也会写。`tarlab lineage <项目或放项目的目录>...` 列出哪些项目延续自哪些项目（`--json` 输出数据）；旧项目目录被删掉时标为 missing。
 - **可信功能评测集**：`tarlab eval trust [--only seal|refs|novelty|rigor] [--out 结果.json]`。`seal` 离线改动封存和未封存文件，`refs` 用真实文献混入虚构的、张冠李戴的、题目是真的但 DOI 或 arXiv 编号指向另一篇论文的条目，`novelty` 把已发表论文的想法当新想法检索、看能否找到原文，`rigor` 用平台给审稿人的同一段要求审查植入缺陷的实验方案（用主 Agent 的模型），`memory` 评测记忆的检索、是否避免重蹈覆辙，以及整理时能否找出重复和矛盾。各套案例数：封存 8、引用 53、撞题 26、严谨性 49（8 类缺陷，10 份无缺陷）、记忆 25 个查询和 10 个想法。案例只增不改；0.2.2 之后扩充过，和 0.2.2 及更早版本的结果不能直接比。文献服务限流时相应条目记为“无结论”，不算漏检。数据在 `tar_lab/evals/data/`。
+- **审稿和真人评审差多少**：`tarlab eval review --venue ICLR [--n 20] [--papers 目录]`。从会议公开的评审数据里抽一批论文（一半录用、一半拒稿；不带 `--papers` 时只列出抽到的论文和下载地址），你把论文放进目录（`<OpenReview 编号>.pdf`、`.txt` 或 `.md`），模型按平台审稿人的要求逐篇打分并给出录用或拒稿，再和真人评审比较：打分与真人平均分的等级相关、平均偏高或偏低多少、录用拒稿判断一致的比例、把拒稿论文判成录用的比例。审稿前会去掉标题和作者、会议状态行、致谢。注意：录用论文公开的是终稿，已经按评审意见改过，所以结果偏乐观，只能当上限看；用主 Agent 的模型，每篇要读全文，花费比其他评测高。
+- **可复现包**：`tarlab repro pack <项目> <新目录>` 把别人核对最终数字需要的东西打成一个目录：工作区（代码、配置、封存的评估、结果、论文）、每个文件的哈希、账本里关于封存评估的记录（封存了哪些文件、运行期间有没有被改动）、评估协议原文。超过 100 MB 的文件（`--max-file-mb` 可调）和可能含密钥的文件不复制，只列出名字和哈希；账本本身不放进去，因为里面有你和 Agent 的对话。`tarlab repro verify <包>` 核对哈希；`tarlab repro rerun <包> <工作目录> --command "<协议里的命令>"` 在包的副本里重跑（命令必须原样出现在协议里），再逐个数字比较 `results/final/` 里的 JSON（相对误差默认 1e-6）。数字对得上，说明包里的代码和数据在这台机器上能得到这些数字；它不能证明当初的运行是诚实的。
 
 - **远程 GPU 机器（例如恒源云）**：实验需要比本机更大的显卡时，工程师和最终评估工单可以在远程机器上执行，Agent 仍在本机。
-  - 配置：`~/.config/tar-lab/remote.toml`（格式见 `tar_lab/remote/config.py`）写机器的 SSH 别名、工作目录（恒源云用 `/hy-tmp/...`）、显卡、每小时价格（可用人民币，按 `[exchange_rates]` 折算）、计费方式（`hourly` 按量 / `prepaid` 包日包周）、空闲多久关机和单次时长上限。只用 SSH 密钥登录：先 `ssh-keygen -t ed25519`，用控制台给的密码执行一次 `ssh-copy-id -p <端口> root@i-N.gpushare.com`，再在 `~/.ssh/config` 里写 `Host hy-4090` / `HostName` / `Port` / `User root`；密码不交给平台，也不写进任何文件。`tarlab remote check hy4090` 检查能否连上。
+  - 配置：`~/.config/tar-lab/remote.toml`（格式见 `tar_lab/remote/config.py`）写机器的 SSH 别名、工作目录（恒源云用 `/hy-tmp/...`）、显卡、每小时价格（可用人民币，按 `[exchange_rates]` 折算）、计费方式（`hourly` 按量 / `prepaid` 包日包周）、空闲多久关机和单次时长上限。只用 SSH 密钥登录：先 `ssh-keygen -t ed25519`，用控制台给的密码执行一次 `ssh-copy-id -p <端口> root@i-N.gpushare.com`，再在 `~/.ssh/config` 里写 `Host hy-4090` / `HostName` / `Port` / `User root`；密码不交给平台，也不写进任何文件。`tarlab remote check hy4090` 检查能否连上。配了多台机器时，平台用正在运行的那台；都没开时，按文件里的先后顺序，用第一台“单价 × 时长上限”不超过剩余预算的，所以把最想用的写在前面。
   - 运行：主 Agent 给要用 GPU 的工单标 `compute: remote`。机器没开时平台先按“单价 × 时长上限”检查预算，再通知你去控制台开机，你回复“已开机”、平台连上后才派工单；连不上会再问一次。工单只能通过平台的 `remote` 工具操作机器（上传、短命令、后台任务、取回 `results/`），每次调用记进账本。
   - 计费和关机：用机时长 × 单价计入项目花费。按量计费时，没有远程工单、也没有在跑的后台任务超过 `idle_minutes`，或到了 `max_hours`，或项目结束、暂停，平台先取回 `results/`，再执行 `shutdown` 关机并通知你；再次开机仍要你在控制台操作。`idle_minutes = 0` 表示空闲不关机，只在时长上限或项目结束、暂停时关机。包日包周不关机，也不计入花费。恒源云按量实例关机 24 小时后会清空 `/hy-tmp`，所以结果一定要取回。
   - 封存的最终评估：只能用 `remote_final`。命令必须原样写在 `eval/final/protocol.md` 里；平台上传封存文件并核对哈希，以一次批处理运行，结束后再核对一次，只取回 `results/final/<工单>/`。远程改动了封存文件、回传里夹带封存文件、或没有经过 `remote_final` 收尾，都按封存被破坏记录和披露。平台无法证明远程机器本身可信（需求 §15“远程执行与封存”第 6 条）。
@@ -217,6 +220,10 @@ uv run tarlab memory stats                             # 每条记忆被看过�
 uv run tarlab memory tidy                              # 找重复和矛盾；合并要逐条 accept
 uv run tarlab disclose <项目> --format thesis          # 从账本导出 AI 使用声明和证据
 uv run tarlab eval trust --out trust.json              # 可信功能评测集
+uv run tarlab eval review --venue ICLR --n 20          # 列出抽到的论文；加 --papers <目录> 开始评测
+uv run tarlab repro pack projects/<项目> 包目录         # 可复现包；verify 核对，rerun 重跑并比较数字
+uv run tarlab lineage projects/                       # 哪些项目延续自哪些项目
+uv run tarlab tex diff 旧论文目录 新论文目录            # 标出增删的对照稿 diff.pdf
 ```
 
 - **投稿场所信息**：会议等级、截稿日期来自 ccfddl/ccf-deadlines（MIT，社区维护），页数、匿名要求和模板来自 `tar_lab/templates/venues/index.toml`（由各 `SOURCE.md` 整理，CCF 等级按第 7 版目录；两者不一致时以本地为准并给出提醒）。立项时主 Agent 拿到真实的截稿列表来出题；立项后平台查一次立项书里的目标会议，记进账本（`venue.facts`），之后每次决策都能看到，目标会议改了会重查。`tex check --venue ICLR` 直接套用该会议的页数（区分是否含参考文献）和匿名检查。
@@ -250,6 +257,12 @@ Undermind 不可用时，Agent 用 `literature` 工具查 OpenAlex、Semantic Sc
 
 ## 版本
 
+- **未发布（0.2.2 之后，在分支 `feat/group-memory` 上）**：
+  - 科研记忆：课题组共享的记忆（`TARLAB_GROUP_MEMORY_DIR`，逐条共享，记作者）和课题组画像；入门简报（`tarlab memory onboard`）；使用统计（`memory stats`）、新结果推翻旧条目、合并重复和列出矛盾（`memory tidy`）；并入另一份记忆（`memory absorb`）；超过 80 条时先由模型写中英文关键词再检索。
+  - 项目：延续以前的项目（`tarlab new --parent`，`tarlab lineage`）；审稿意见入口可生成对照稿（`tarlab tex diff`）；可复现包（`tarlab repro`）；多台远程机器时用第一台预算内的。
+  - 评测：可信评测集扩充（引用 53、撞题 26、严谨性 49、记忆 25 个查询和 10 个想法，新增整理功能的评测）；审稿与真人评审的对比（`tarlab eval review`）。
+  - 修复：FIX-016（题目真实但 DOI 或 arXiv 编号指向另一篇论文的引用被判为已核实）。
+  - 以上涉及模型的部分只用假模型测过；引用核验的评测实跑过一次。
 - **0.2.2**：
   - 修复：FIX-015（导入时 `Authorization: Bearer` 后 8 到 31 位的令牌漏遮，批量目录里的汇总文件和 README 读不到），详见 [缺陷记录](docs/system_defects_and_remediation_log.md)。
   - 新功能：远程 GPU 机器（需求 §15 C10、C11 第一版）。工程师和最终评估工单可以经 SSH 在远程机器上执行；需要用户在服务商控制台开机的机器（如恒源云），由平台通知开机、记账，空闲或到时长上限时取回结果并关机；封存的最终评估在远程只能通过 `remote_final` 运行一次，前后核对封存文件。还没在真实实例上跑过完整项目。

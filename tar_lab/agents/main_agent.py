@@ -413,7 +413,11 @@ ENTRY_NOTES: dict[str, str] = {
         "This project answers reviews of an existing paper (`inputs/`: the reviews and the "
         "paper). The topic is given. Deliver `reports/review_response.md` (every point, "
         "with what was done or why not), the supplementary experiments the reviews call "
-        "for, and the revised paper in `paper/`."),
+        "for, and the revised paper in `paper/`. When the submitted version's LaTeX "
+        "sources are at hand (in `inputs/`, or a parent project's `paper/` under "
+        "`inputs/parents/`), also have the writer build the marked-up comparison with "
+        "`tarlab tex diff <submitted paper dir> paper` (`paper/diff.pdf`), which reviewers "
+        "expect with a response."),
     "novelty": (
         "This project is a novelty search before a proposal, grant or patent: survey only, "
         "no experiments and no paper (the platform rejects those stages). Deliver "

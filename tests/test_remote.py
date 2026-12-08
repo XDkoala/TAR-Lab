@@ -17,7 +17,7 @@ from tar_lab.core import seal
 from tar_lab.core.compute import LEASE_ENDED, LEASE_STARTED
 from tar_lab.core.ledger import Ledger
 from tar_lab.core.workorder import Limits, WorkOrder, WorkResult
-from tar_lab.orchestration import projects
+from tar_lab.orchestration import projects, remote_lab
 from tar_lab.orchestration.remote_lab import DECLINED, STARTED
 from tar_lab.remote import config
 from tar_lab.remote.config import Host, RemoteError
@@ -383,3 +383,37 @@ def test_default_transport_uses_ssh_in_batch_mode(tmp_path: Path) -> None:
     t = Transport(host(tmp_path))
     assert t.prefix[0] == "ssh" and "BatchMode=yes" in t.prefix and t.prefix[-1] == "hy-4090"
     assert subprocess.run(["ssh", "-V"], capture_output=True, check=False).returncode == 0
+
+
+def test_with_several_machines_the_first_that_fits_the_budget_is_used(tmp_path: Path) -> None:
+    def two(name: str, budget_left_for: tuple[float, float]) -> Any:
+        dear = Host("big", "big", str(tmp_path / name / "r1"), "A100", usd_per_hour=budget_left_for[0],
+                    price_note="dear", shutdown_command="true")
+        cheap = Host("small", "small", str(tmp_path / name / "r2"), "RTX 4090",
+                     usd_per_hour=budget_left_for[1], price_note="cheap",
+                     shutdown_command="true")
+        lab, _ = make_lab(tmp_path / name, FakeModel([decision([remote_order()]),
+                                                     decision([remote_order()]), decision()]),
+                          [], clock=Clock(), remote_hosts={"big": dear, "small": cheap},
+                          remote_transport=local)
+        approve_topic(lab)
+        return lab
+
+    # Both fit: the first configured one (the user's preference), not the cheapest.
+    lab = two("a", (0.5, 0.1))
+    lab.step()
+    [q] = lab.questions().values()
+    assert q.payload["host"] == "big"
+    # A second remote order while the question is open waits for the same machine.
+    lab.step()
+    assert {h["host"] for h in remote_lab.held(lab)} == {"big"} and len(lab.questions()) == 1
+    # The first does not fit the budget ($30): the next one that does is asked for.
+    lab = two("b", (100.0, 0.1))
+    lab.step()
+    [q] = lab.questions().values()
+    assert q.payload["host"] == "small" and not lab._events("lab.order_rejected")
+    # None fits: refused with the smallest worst case and a word on the others.
+    lab = two("c", (100.0, 50.0))
+    lab.step()
+    [r] = lab._events("lab.order_rejected")
+    assert "starting small" in r.payload["reason"] and "other 1 configured" in r.payload["reason"]

@@ -140,3 +140,46 @@ def build(paper_dir: Path, main: str = "main.tex", timeout: float = 600,
     pdf = paper_dir / f"{Path(main).stem}.pdf"
     return TexBuild(pdf if proc.returncode == 0 and pdf.is_file() else None, log,
                     proc.returncode, engine.name)
+
+
+def find_latexdiff() -> str | None:
+    """``latexdiff`` from the local TeX Live, else from PATH (it needs Perl)."""
+    bin_dir = find_texlive_bin()
+    if bin_dir and _executable(bin_dir / "latexdiff"):
+        return str(bin_dir / "latexdiff")
+    return shutil.which("latexdiff")
+
+
+def diff(old_dir: Path, new_dir: Path, main: str = "main.tex", out: str = "diff.tex",
+         timeout: float = 600) -> TexBuild:
+    """A marked-up comparison of two versions of a paper: ``latexdiff`` of ``old_dir/main``
+    against ``new_dir/main`` (included files flattened), written to ``new_dir/out`` and
+    compiled there, so figures and the bibliography of the new version are used. Additions
+    and deletions show in colour; for a reply to reviewers, not for submission."""
+    old, new = old_dir.resolve() / main, new_dir.resolve() / main
+    log = new.parent / "build.log"
+    tool = find_latexdiff()
+    for problem in ((f"{old} not found" if not old.is_file() else ""),
+                    (f"{new} not found" if not new.is_file() else ""),
+                    ("latexdiff not found: it comes with TeX Live (see README) and needs Perl"
+                     if tool is None else "")):
+        if problem:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(f"{problem}\n", encoding="utf-8")
+            return TexBuild(None, log, 127)
+    assert tool is not None
+    bin_dir = find_texlive_bin()
+    env = {**os.environ, **({"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+                            if bin_dir else {})}
+    try:
+        proc = subprocess.run([tool, "--flatten", str(old), str(new)], cwd=new.parent,
+                              capture_output=True, text=True, timeout=timeout, check=False,
+                              env=env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log.write_text(f"latexdiff failed: {exc}\n", encoding="utf-8")
+        return TexBuild(None, log, 124)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        log.write_text(f"latexdiff failed:\n{proc.stderr}\n", encoding="utf-8")
+        return TexBuild(None, log, proc.returncode or 1)
+    (new.parent / out).write_text(proc.stdout, encoding="utf-8")
+    return build(new.parent, out, timeout)

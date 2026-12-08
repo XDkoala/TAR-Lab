@@ -113,3 +113,32 @@ def test_real_build(tmp_path: Path) -> None:
     result = tex.build(tmp_path)
     assert result.pdf is not None, result.log.read_text()
     assert result.engine.startswith("texlive")
+
+
+def test_diff_without_sources_or_tool_fails_cleanly(tmp_path: Path, no_engines: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    (new / "main.tex").write_text("x")
+    missing = tex.diff(old, new)
+    assert missing.pdf is None and "old/main.tex not found" in missing.log.read_text()
+    (old / "main.tex").write_text("x")
+    monkeypatch.setattr(tex, "find_latexdiff", lambda: None)
+    no_tool = tex.diff(old, new)
+    assert no_tool.returncode == 127 and "latexdiff not found" in no_tool.log.read_text()
+
+
+@needs_texlive
+@pytest.mark.skipif(tex.find_latexdiff() is None or shutil.which("perl") is None,
+                    reason="needs latexdiff and Perl")
+def test_real_diff_marks_what_changed(tmp_path: Path) -> None:
+    for name, body in (("old", "We run one seed."), ("new", "We run five seeds.")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "main.tex").write_text(
+            f"\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}\n")
+    made = tex.diff(tmp_path / "old", tmp_path / "new")
+    assert made.pdf is not None and made.pdf.name == "diff.pdf", made.log.read_text()
+    marked = (tmp_path / "new" / "diff.tex").read_text()
+    assert "\\DIFadd" in marked and "\\DIFdel" in marked
+    assert (tmp_path / "new" / "main.tex").read_text().count("DIF") == 0  # the paper is untouched
