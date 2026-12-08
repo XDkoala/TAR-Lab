@@ -275,7 +275,7 @@ failure does not repeat it. Quote the sentence your answer rests on in `evidence
 def _memory_store(root: Path, cases: dict[str, Any]) -> tuple[Any, dict[str, str]]:
     from tar_lab.memory.store import Memory
 
-    memory = Memory(root)
+    memory = Memory(root, group=None)  # synthetic entries only, never the real group's
     ids = {}
     for e in cases["entries"]:
         ids[e["key"]] = memory.add(e["kind"], e["title"], e["text"],

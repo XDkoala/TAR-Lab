@@ -442,7 +442,7 @@ class Lab:
         (text and hash), so the ledger shows what the agents were told."""
         if self.memory is None:
             return ""
-        text = self.memory.profile()
+        text = self.memory.profiles()
         last = self._events("memory.profile")
         if text and (not last or last[-1].payload["text"] != text):
             self.ledger.append("memory.profile", None, {
@@ -695,9 +695,10 @@ class Lab:
                             "entry_id": done.payload.get("entry_id") if done else None})
         return out
 
-    def accept_memory(self, draft_id: str, **edits: Any) -> str:
-        """Store a draft (optionally edited: kind, title, text, tags) in the research memory;
-        the entry names this project and what the draft's evidence points to."""
+    def accept_memory(self, draft_id: str, *, scope: str = "private", **edits: Any) -> str:
+        """Store a draft (optionally edited: kind, title, text, tags) in the research memory,
+        the user's own or the group's (``scope``); the entry names this project and what the
+        draft's evidence points to."""
         if self.memory is None:
             raise RuntimeError("no research memory configured")
         draft = next((d for d in self.memory_drafts() if d["draft_id"] == draft_id), None)
@@ -710,8 +711,10 @@ class Lab:
             draft["kind"], draft["title"], draft["text"],
             {"title": charter.title if charter else "", "root": str(root),
              "ledger": str(self.ledger.path)},
-            self._sources(draft.get("evidence", [])), draft.get("tags", []))
-        self.ledger.append("memory.accepted", None, {"draft_id": draft_id, "entry_id": entry.id})
+            self._sources(draft.get("evidence", [])), draft.get("tags", []), scope=scope)
+        self.ledger.append("memory.accepted", None, {
+            "draft_id": draft_id, "entry_id": entry.id, "scope": entry.scope,
+            "author": entry.author})
         return entry.id
 
     def reject_memory(self, draft_id: str) -> None:

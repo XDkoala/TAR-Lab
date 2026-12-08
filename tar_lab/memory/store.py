@@ -15,10 +15,18 @@ Beside the entries, ``profile.md`` is the user's own description of their resear
 whole instead of searched. ``imports/`` holds the user's material brought in with
 ``tarlab memory import``: a snapshot of what the model read, the files' hashes and the drafts
 waiting for the user (``tar_lab.memory.ingest``).
+
+A research group shares a second directory (``$TARLAB_GROUP_MEMORY_DIR``, on a shared server
+or a mounted share). Where an entry lives is its scope: the user's own directory is private,
+the group's is read by every member. Who may read and write is decided by the file system's
+permissions on the two directories, not by this code; the rules here (only the author
+deletes or withdraws a shared entry) are conventions among people who can all write there.
+Entries are shared one by one, by the user; imports and their snapshots stay private.
 """
 
 from __future__ import annotations
 
+import getpass
 import hashlib
 import json
 import math
@@ -33,6 +41,7 @@ from typing import Any
 
 KINDS = ("literature", "decision", "failure", "negative_result", "baseline", "config",
          "review", "lesson")
+SCOPES = ("private", "group")
 PROFILE = "profile.md"
 IMPORTS = "imports"
 # While the memory has at most this many entries, every entry is a candidate for the model
@@ -50,6 +59,22 @@ def default_dir() -> Path:
     return Path(base) / "tar-lab" / "memory"
 
 
+def group_dir() -> Path | None:
+    """The research group's shared memory, when one is configured."""
+    path = os.environ.get("TARLAB_GROUP_MEMORY_DIR")
+    return Path(path) if path else None
+
+
+def current_user() -> str:
+    """Who confirms entries here: ``$TARLAB_USER``, else the login name."""
+    if (name := os.environ.get("TARLAB_USER", "").strip()):
+        return name
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):
+        return ""
+
+
 @dataclass(frozen=True)
 class Entry:
     id: str
@@ -63,6 +88,10 @@ class Entry:
     status: str = "active"  # "active" | "stale"
     stale_reason: str = ""
     origin: str = "project"  # "project" (drafted from a project's ledger) | "user" (import)
+    author: str = ""  # who confirmed it; empty in entries older than this field
+    scope: str = "private"  # "private" | "group": which directory it was read from
+    shared: str = ""  # when it was put in the group's memory
+    stale_by: str = ""  # who marked it stale
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -76,7 +105,8 @@ class Entry:
         known = ({k: v for k, v in data.items() if k in cls.__dataclass_fields__}
                  if isinstance(data, dict) else {})
         wrong = [f"`{n}` must be a string" for n in ("id", "kind", "title", "text", "created",
-                                                      "status", "stale_reason", "origin")
+                                                      "status", "stale_reason", "origin", "author",
+                                                      "scope", "shared", "stale_by")
                  if n in known and not isinstance(known[n], str)]
         wrong += [f"`{n}` must be {what}" for n, kinds, what in (
             ("project", dict, "an object"), ("sources", list | tuple, "a list"),
@@ -90,12 +120,15 @@ class Entry:
                       "tags": tuple(known.get("tags", ()))})
 
     def line(self, width: int = 400) -> str:
-        stale = f" STALE ({self.stale_reason})" if self.status == "stale" else ""
+        by = f" by {self.stale_by}" if self.stale_by and self.scope == "group" else ""
+        stale = f" STALE{by} ({self.stale_reason})" if self.status == "stale" else ""
         where = self.project.get("title") or self.project.get("root", "")
         if self.origin == "user":
             where = f"user material: {where}"
         text = self.text if len(self.text) <= width else self.text[:width] + "…"
         tags = f" [{', '.join(self.tags)}]" if self.tags else ""
+        if self.scope == "group":  # the user's own entries need no name
+            where += ", group" + (f", by {self.author}" if self.author else "")
         return (f"- [{self.id}] {self.kind}, {where}, {self.created[:10]}{stale}: {self.title}."
                 f"{tags} {text}")
 
@@ -114,34 +147,70 @@ class Memory:
     # Files the last read skipped or read only in part (hand edits that went wrong): one line
     # each, for the user to fix. A broken file never stops the rest of the memory.
     problems: list[str] = field(default_factory=list)
+    # The research group's shared directory (None: this user's memory only) and who this is.
+    group: Path | None = field(default_factory=group_dir)
+    user: str = field(default_factory=current_user)
 
-    def _path(self, entry_id: str) -> Path:
-        if not re.fullmatch(r"m[0-9a-f]{8,}", entry_id):
-            raise KeyError(f"no memory entry {entry_id}")
-        return self.root / f"{entry_id}.json"
+    def __post_init__(self) -> None:
+        if self.group is not None and self.group.resolve() == self.root.resolve():
+            self.group = None
+
+    def _dir(self, scope: str) -> Path:
+        if scope not in SCOPES:
+            raise ValueError(f"unknown scope {scope!r}; one of {', '.join(SCOPES)}")
+        if scope == "private":
+            return self.root
+        if self.group is None:
+            raise ValueError("no group memory configured (set TARLAB_GROUP_MEMORY_DIR to the "
+                             "group's shared directory)")
+        return self.group
+
+    def _dirs(self) -> list[tuple[str, Path]]:
+        return [("private", self.root), *([("group", self.group)] if self.group else [])]
+
+    def _path(self, entry_id: str) -> tuple[str, Path]:
+        """The scope and file of an entry; KeyError when there is none."""
+        if re.fullmatch(r"m[0-9a-f]{8,}", entry_id):
+            for scope, where in self._dirs():
+                if (path := where / f"{entry_id}.json").is_file():
+                    return scope, path
+        raise KeyError(f"no memory entry {entry_id}")
 
     def add(self, kind: str, title: str, text: str, project: dict[str, str],
             sources: Sequence[dict[str, Any]] = (), tags: Iterable[str] = (), *,
-            origin: str = "project") -> Entry:
+            origin: str = "project", scope: str = "private") -> Entry:
         if kind not in KINDS:
             raise ValueError(f"unknown memory kind {kind!r}; one of {', '.join(KINDS)}")
+        self._dir(scope)
+        now = datetime.now(UTC).isoformat(timespec="seconds")
         entry = Entry(f"m{secrets.token_hex(5)}", kind, title.strip(), text.strip(),
                       dict(project), tuple(sources), tuple(t.strip() for t in tags if t.strip()),
-                      datetime.now(UTC).isoformat(timespec="seconds"), origin=origin)
+                      now, origin=origin, author=self.user)
+        if scope == "group":
+            entry = self._for_group(entry, now)
         self._write(entry)
         return entry
 
+    def _for_group(self, entry: Entry, now: str) -> Entry:
+        """``entry`` as the group reads it. Its sources point into the author's own files
+        (project, import snapshot), which are not copied: each names who holds it."""
+        author = entry.author or self.user
+        return replace(entry, scope="group", shared=now, author=author, sources=tuple(
+            {**s, "holder": s.get("holder") or author} for s in entry.sources))
+
     def _write(self, entry: Entry, keep: dict[str, Any] | None = None) -> None:
-        """Write ``entry``, keeping the fields of ``keep`` (the file as read) it does not know."""
-        self.root.mkdir(parents=True, exist_ok=True)
-        path = self._path(entry.id)
+        """Write ``entry`` where its scope says, keeping the fields of ``keep`` (the file as
+        read) it does not know."""
+        where = self._dir(entry.scope)
+        where.mkdir(parents=True, exist_ok=True)
+        path = where / f"{entry.id}.json"
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps({**(keep or {}), **entry.to_dict()}, ensure_ascii=False,
                                   indent=2),
                        encoding="utf-8")
         tmp.replace(path)
 
-    def _read(self, path: Path) -> tuple[Entry, dict[str, Any]]:
+    def _read(self, path: Path, scope: str = "private") -> tuple[Entry, dict[str, Any]]:
         """The entry in ``path`` and its raw JSON; ValueError says what is wrong with it."""
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
@@ -150,48 +219,74 @@ class Memory:
         entry = Entry.from_dict(raw)
         if entry.id != path.stem:
             raise ValueError(f"`id` {entry.id!r} does not match the file name")
-        return entry, raw
+        return replace(entry, scope=scope), raw
 
     def get(self, entry_id: str) -> Entry:
-        path = self._path(entry_id)
-        if not path.is_file():
-            raise KeyError(f"no memory entry {entry_id}")
-        return self._read(path)[0]
+        scope, path = self._path(entry_id)
+        return self._read(path, scope)[0]
 
     def entries(self, *, stale: bool = True) -> list[Entry]:
-        """Every readable entry; files that cannot be read are skipped and listed in
-        ``problems``, as are fields this version ignores."""
+        """Every readable entry, the user's own and the group's; files that cannot be read
+        are skipped and listed in ``problems``, as are fields this version ignores."""
         self.problems = [f"warning: {w}" for w in self.warnings()]
-        if not self.root.is_dir():
-            return []
-        found = []
-        for p in sorted(self.root.glob("m*.json")):
-            try:
-                entry, raw = self._read(p)
-            except ValueError as exc:
-                self.problems.append(f"{p.name}: skipped ({exc})")
+        found: dict[str, Entry] = {}
+        for scope, where in self._dirs():
+            if not where.is_dir():
                 continue
-            if extra := sorted(set(raw) - set(Entry.__dataclass_fields__)):
-                self.problems.append(f"{p.name}: ignored unknown fields {', '.join(extra)}")
-            found.append(entry)
-        return sorted((e for e in found if stale or e.status == "active"),
+            for p in sorted(where.glob("m*.json")):
+                name = p.name if scope == "private" else f"{where}/{p.name}"
+                try:
+                    entry, raw = self._read(p, scope)
+                except ValueError as exc:
+                    self.problems.append(f"{name}: skipped ({exc})")
+                    continue
+                if extra := sorted(set(raw) - set(Entry.__dataclass_fields__)):
+                    self.problems.append(f"{name}: ignored unknown fields {', '.join(extra)}")
+                found.setdefault(entry.id, entry)
+        return sorted((e for e in found.values() if stale or e.status == "active"),
                       key=lambda e: e.created)
 
     def retire(self, entry_id: str, reason: str) -> Entry:
-        """Mark an entry overturned by later results; it stays, flagged, with the reason."""
-        path = self._path(entry_id)
-        if not path.is_file():
-            raise KeyError(f"no memory entry {entry_id}")
-        current, raw = self._read(path)
-        entry = replace(current, status="stale", stale_reason=reason.strip())
+        """Mark an entry overturned by later results; it stays, flagged, with the reason and
+        who flagged it. Any member may flag a group entry."""
+        scope, path = self._path(entry_id)
+        current, raw = self._read(path, scope)
+        entry = replace(current, status="stale", stale_reason=reason.strip(), stale_by=self.user)
         self._write(entry, keep=raw)
         return entry
 
+    def _mine(self, entry: Entry, what: str) -> None:
+        if entry.scope == "group" and entry.author and entry.author != self.user:
+            raise ValueError(f"{entry.id} was shared by {entry.author}; only they {what} it "
+                             "(you can mark it stale with a reason)")
+
     def delete(self, entry_id: str) -> None:
-        path = self._path(entry_id)
-        if not path.is_file():
-            raise KeyError(f"no memory entry {entry_id}")
+        scope, path = self._path(entry_id)
+        self._mine(self._read(path, scope)[0], "delete")
         path.unlink()
+
+    def share(self, entry_id: str) -> Entry:
+        """Move one of the user's entries into the group's memory."""
+        scope, path = self._path(entry_id)
+        current, raw = self._read(path, scope)
+        if scope == "group":
+            raise ValueError(f"{entry_id} is already in the group's memory")
+        entry = self._for_group(current, datetime.now(UTC).isoformat(timespec="seconds"))
+        self._write(entry, keep=raw)
+        path.unlink()
+        return entry
+
+    def unshare(self, entry_id: str) -> Entry:
+        """Take an entry the user shared back into their own memory."""
+        scope, path = self._path(entry_id)
+        current, raw = self._read(path, scope)
+        if scope != "group":
+            raise ValueError(f"{entry_id} is not in the group's memory")
+        self._mine(current, "withdraw")
+        entry = replace(current, scope="private", shared="")
+        self._write(entry, keep=raw)
+        path.unlink()
+        return entry
 
     def search(self, query: str, limit: int = 5, *, stale: bool = True) -> list[Entry]:
         """Entries sharing the most informative words with ``query``; rarer words count
@@ -227,12 +322,16 @@ class Memory:
     def warnings(self) -> list[str]:
         """Problems with where the memory lives: inside a Git work tree its entries (the
         user's private research) could be committed and published."""
-        here = self.root.resolve()
-        repo = next((d for d in (here, *here.parents) if (d / ".git").exists()), None)
-        return [] if repo is None else [
-            (f"the memory directory {self.root} is inside the Git repository {repo}; its "
-             "entries could be committed and published. Move it (TARLAB_MEMORY_DIR) or ignore "
-             "it in that repository.")]
+        out = []
+        for _, where in self._dirs():
+            here = where.resolve()
+            repo = next((d for d in (here, *here.parents) if (d / ".git").exists()), None)
+            if repo is not None:
+                out.append(f"the memory directory {where} is inside the Git repository {repo}; "
+                           "its entries could be committed and published. Move it "
+                           "(TARLAB_MEMORY_DIR, TARLAB_GROUP_MEMORY_DIR) or ignore it in that "
+                           "repository.")
+        return out
 
     # ---- the user's research profile --------------------------------------------------
 
@@ -246,11 +345,29 @@ class Memory:
         except (OSError, UnicodeDecodeError):
             return ""
 
-    def set_profile(self, text: str) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
-        tmp = self.profile_path.with_suffix(".tmp")
+    def set_profile(self, text: str, scope: str = "private") -> None:
+        path = self._dir(scope) / PROFILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
         tmp.write_text(text.strip() + "\n", encoding="utf-8")
-        tmp.replace(self.profile_path)
+        tmp.replace(path)
+
+    def group_profile(self) -> str:
+        """The group's own description (directions, shared resources, what it gave up)."""
+        if self.group is None:
+            return ""
+        try:
+            return (self.group / PROFILE).read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return ""
+
+    def profiles(self) -> str:
+        """What the agents are told about the user: their profile, then the group's."""
+        mine, group = self.profile(), self.group_profile()
+        if not group:
+            return mine
+        return "\n\n".join(filter(None, (
+            mine, "# The research group's profile (shared by the group)\n" + group)))
 
     # ---- imported user material -------------------------------------------------------
 
@@ -304,12 +421,14 @@ class Memory:
                     return record, d
         raise KeyError(f"no pending import draft {draft_id}")
 
-    def accept_import(self, draft_id: str, **edits: Any) -> str:
-        """Store an import draft (optionally edited: kind, title, text, tags). An entry names
+    def accept_import(self, draft_id: str, *, scope: str = "private", **edits: Any) -> str:
+        """Store an import draft (optionally edited: kind, title, text, tags), in the user's
+        memory or the group's (``scope``; the profile draft is always the user's). An entry names
         the files its evidence points to (else all the import read) with their hashes, and
         the snapshot; the profile draft is appended to ``profile.md``. Returns the entry id,
         or "profile"."""
         record, draft = self._import_draft(draft_id)
+        self._dir(scope)
         draft.update({k: v for k, v in edits.items() if v is not None})
         if draft["kind"] == "profile":
             dated = f"## From {record['title']} ({record['created'][:10]})"
@@ -326,7 +445,8 @@ class Memory:
             entry_id = self.add(draft["kind"], draft["title"], draft["text"],
                                 {"title": record["title"], "root": ", ".join(record["paths"]),
                                  "import": record["id"]},
-                                sources, draft.get("tags", []), origin="user").id
+                                sources, draft.get("tags", []), origin="user",
+                                scope=scope).id
         draft.update(state="accepted", entry_id=entry_id)
         self._write_import(record)
         return entry_id
@@ -345,8 +465,9 @@ def brief(entries: Sequence[Entry], heading: str = "Research memory",
         return ""
     why = why or {}
     return "\n".join([
-        (f"## {heading} (from this user's earlier projects and material; leads, not evidence: "
-         "cite this project's results and real papers, never the memory)"),
+        (f"## {heading} (from this user's earlier projects and material and, where marked "
+         "`group`, their research group's; leads, not evidence: cite this project's results "
+         "and real papers, never the memory)"),
         *(e.line() + (f"\n  relevant because: {why[e.id]}" if why.get(e.id) else "")
           for e in entries)])
 
@@ -358,6 +479,6 @@ def profile_brief(text: str) -> str:
     body = text.strip()
     if len(body) > PROFILE_LIMIT:
         body = body[:PROFILE_LIMIT] + "…"
-    return ("## The user's research profile (written by the user: their directions, methods, "
-            "resources and earlier work; build on it, do not repeat what they gave up "
-            "without saying what is different)\n" + body)
+    return ("## The user's research profile (written by the user, and by their research group "
+            "where marked: directions, methods, resources and earlier work; build on it, do "
+            "not repeat what was given up without saying what is different)\n" + body)

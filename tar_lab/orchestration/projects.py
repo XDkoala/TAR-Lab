@@ -23,6 +23,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -380,6 +381,25 @@ def import_memory(paths: Sequence[Path], note: str = "", language: str = "Chines
     return {"import": import_id, "model": model, "usage": asdict(usage),
             "usd": estimate_usd(model, usage),
             "drafts": [d for d in memory.import_drafts() if d["import"] == import_id]}
+
+
+def onboard(direction: str, language: str = "Chinese", memory: Memory | None = None, *,
+            limit: int = 30) -> dict[str, Any]:
+    """A briefing on ``direction`` for someone new to it, written by the main agent's model
+    from the memory (the user's and the group's). Blocks for the model."""
+    from tar_lab.memory import onboard as onboarding
+    from tar_lab.memory.recall import JsonModel as RecallModel
+
+    memory = memory or Memory()
+    executors = registry.build()
+    main = registry.main_executor(executors)
+    with tempfile.TemporaryDirectory() as tmp:
+        pack = onboarding.write(cast(RecallModel, executors[main]), memory, direction,
+                                language=language, limit=limit, log_dir=Path(tmp))
+    model = str(getattr(executors[main], "model", main))
+    return {"text": pack.text, "entries": [e.id for e in pack.entries],
+            "dropped": pack.dropped, "error": pack.error, "model": model,
+            "usage": asdict(pack.usage), "usd": estimate_usd(model, pack.usage)}
 
 
 def import_drafts(memory: Memory | None = None) -> list[dict[str, Any]]:

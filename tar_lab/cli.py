@@ -495,6 +495,19 @@ def build_parser() -> argparse.ArgumentParser:
     mem_profile = mem.add_parser("profile", help="show your research profile, or replace it")
     mem_profile.add_argument("--set", type=Path, metavar="FILE",
                              help="replace it with FILE's text ('-' reads stdin)")
+    mem_profile.add_argument("--group", action="store_true", dest="for_group",
+                             help="the research group's profile instead of your own")
+    mem.add_parser("share", help="move one of your entries into the group's memory "
+                                 "(TARLAB_GROUP_MEMORY_DIR)").add_argument("id")
+    mem.add_parser("unshare", help="take an entry you shared back into your own memory"
+                   ).add_argument("id")
+    mem_onboard = mem.add_parser("onboard", help="a briefing for someone starting on a "
+                                                 "direction, written from the memory; every "
+                                                 "statement names its entries")
+    mem_onboard.add_argument("direction")
+    mem_onboard.add_argument("--lang", default="Chinese")
+    mem_onboard.add_argument("--limit", type=int, default=30, help="entries to draw on")
+    mem_onboard.add_argument("--out", type=Path, help="write the briefing to this file")
     mem.add_parser("show", help="one entry with its sources").add_argument("id")
     mem_retire = mem.add_parser("retire", help="mark an entry overturned by later results")
     mem_retire.add_argument("id")
@@ -516,6 +529,8 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "accept":
             cmd.add_argument("--title")
             cmd.add_argument("--text")
+            cmd.add_argument("--share", action="store_true",
+                             help="store it in the group's memory instead of your own")
     disc = groups.add_parser("disclose", help="write the AI-use statement and its evidence "
                                               "from the ledger")
     disc.add_argument("project", type=Path)
@@ -989,6 +1004,23 @@ def _memory_command(args: argparse.Namespace) -> int:
         elif args.command == "delete":
             memory.delete(args.id)
             print(f"Deleted {args.id}.")
+        elif args.command == "share":
+            print(f"Now in the group's memory ({memory.group}):\n{memory.share(args.id).line()}")
+        elif args.command == "unshare":
+            print(f"Back in your own memory ({memory.root}):\n{memory.unshare(args.id).line()}")
+        elif args.command == "onboard":
+            out = projects.onboard(args.direction, args.lang, memory, limit=args.limit)
+            if args.out:
+                args.out.write_text(out["text"], encoding="utf-8")
+                print(f"Wrote {args.out}.")
+            else:
+                print(out["text"])
+            cost = f"${out['usd']:.2f}" if out["usd"] is not None else "unpriced"
+            print(f"{len(out['entries'])} entries used, {out['dropped']} statements dropped for "
+                  f"naming no entry ({out['model']}, {cost}).", file=sys.stderr)
+            if out["error"]:
+                print(f"warning: the model failed, entries listed as they are ({out['error']})",
+                      file=sys.stderr)
         elif args.command == "export":
             text = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in memory.export())
             if args.file:
@@ -1033,8 +1065,11 @@ def _memory_command(args: argparse.Namespace) -> int:
             if args.set:
                 text = (sys.stdin.read() if str(args.set) == "-"
                         else args.set.read_text(encoding="utf-8"))
-                memory.set_profile(text)
-                print(f"Profile written to {memory.profile_path}.")
+                memory.set_profile(text, "group" if args.for_group else "private")
+                print("Profile written to "
+                      f"{(memory.group or memory.root) / 'profile.md' if args.for_group else memory.profile_path}.")
+            elif args.for_group:
+                print(memory.group_profile() or "No group profile yet.")
             else:
                 print(memory.profile() or f"No profile yet ({memory.profile_path}).")
         elif args.command == "drafts":
@@ -1047,13 +1082,15 @@ def _memory_command(args: argparse.Namespace) -> int:
             print(f"{len(drafts)} drafts; review them with `tarlab memory drafts "
                   f"{args.project}`.")
         elif args.command == "accept":
+            scope = "group" if args.share else "private"
             if args.draft_id is None:
-                entry_id = memory.accept_import(args.target, title=args.title, text=args.text)
+                entry_id = memory.accept_import(args.target, scope=scope, title=args.title,
+                                                text=args.text)
             else:
-                entry_id = projects.accept_memory(Path(args.target), args.draft_id,
+                entry_id = projects.accept_memory(Path(args.target), args.draft_id, scope=scope,
                                                   title=args.title, text=args.text)["entry_id"]
             print(f"Added to {memory.profile_path}." if entry_id == "profile"
-                  else f"Stored as {entry_id} in {memory.root}.")
+                  else f"Stored as {entry_id} in {memory.group if args.share else memory.root}.")
         else:
             if args.draft_id is None:
                 memory.reject_import(args.target)

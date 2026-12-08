@@ -161,6 +161,13 @@ tarlab status projects/<项目> --json
   - **导入你自己的材料**：`tarlab memory import <文件或目录>... --note "这是什么"`，可以是笔记、报告、论文 PDF（需要 `pdftotext`）和代码仓库。代码仓库只读说明性的部分：README 和文档、配置、小的结果文件、文件树和 Git 历史，不读源码；可能含凭据的文件（`.env`、`*secret*`、`*token*`、私钥等）不读；像密钥的值先打码再交给模型（`name=value` 和 JSON 里的密钥字段、`key=` 参数、Bearer/Basic 凭据、URL 里的密码、常见令牌前缀、JWT、私钥，以及写在这类字段旁的长随机串；校验和与提交号保留），Notebook 只读代码和文字、不读输出。打码按规则做，不能保证认出所有写法：私人材料先用 `--dry-run` 看一遍。材料会整段发给主 Agent 所用模型的服务商，导入前可以先用 `--dry-run` 看会发出去哪些文件和打码后的全文（不调用模型）；导入的花费不进任何项目账本，只在命令输出里显示，并记在 `imports/<导入号>/import.json`（模型和 token 数）。主 Agent 起草条目和画像补充，`tarlab memory drafts` 查看，`tarlab memory accept <草稿号> [--title/--text]` 或 `reject` 逐条确认；入库的条目注明来自你的材料，出处是文件路径和哈希，以及模型读到的原文快照（`imports/<导入号>/snapshot.txt`）。
   - **挑选**：立项时平台把记忆（条目不多时是全部，多时先按关键词取一批）交给模型，选出真正会改变计划的几条并说明原因，所以中文条目也能被英文想法找到；模型不可用时退回关键词检索。一次决策派出的几张工单合在一次调用里挑（`memory.picked`）。`tarlab memory recall "<想法>"` 可以直接看模型会挑哪些。
   - **是否用上**：主 Agent 每次决策写明哪几条记忆影响了决定、怎么影响的（`memory.used`），选题报告要有“与你以往工作的关系”一节，审稿人对照附带的失败和负面结果检查方案；AI 使用声明列出提供给 Agent 的条目和主 Agent 说明的用法。
+  - **课题组共享的记忆**：把 `TARLAB_GROUP_MEMORY_DIR` 指到课题组共用的目录（共享服务器上的目录，或挂载到本机的共享盘），你就同时有两份记忆：自己的（`TARLAB_MEMORY_DIR`，只有你能看到）和课题组的（组里每个人都能看到）。不设这个变量时一切照旧。
+    - 条目默认存在自己的记忆里。`tarlab memory share <条目>` 把一条移进课题组记忆，`unshare` 移回来；确认草稿时加 `--share` 直接存进课题组记忆。每条都记作者（`TARLAB_USER`，默认是登录名）。
+    - 共享出去的只是条目本身。它的出处（项目文件、导入时的快照）留在作者那里，条目里写明由谁保管，别人要核对就找作者。导入记录和快照始终是私人的。
+    - 课题组的条目谁都可以标记过时（记下是谁、为什么），只有作者能删除或收回。
+    - 课题组画像：`tarlab memory profile --group [--set 文件]`，写组里的方向、共用的资源、放弃过的方向。它排在你自己的画像后面，一起交给 Agent。
+    - 谁能读写由这两个目录的文件权限决定，平台不做登录和鉴权：能写课题组目录的人，绕过平台也能改里面的文件。“只有作者能删”是组内约定，不是安全措施。
+  - **入门简报**：`tarlab memory onboard "<方向>" [--out 文件]`，给刚接手一个方向的人（新入组的同学，或隔了很久回来的你）。模型从记忆里挑出相关条目，写出做过什么、放弃过什么及原因、能复用什么、踩过的坑、先读什么、从哪里开始。每句话后面标出依据的条目，没有条目支持的话由程序删掉；末尾列出这些条目和作者，方便去问。模型不可用时按原样列出相关条目。简报和记忆一样只是线索。花费不计入任何项目，命令结束时显示。
   - 立项时相关的旧课题、失败经验和可复用的东西先告诉你，也交给主 Agent 起草问题和立项书；派工单时附上和工单相关的几条。项目结束时主 Agent 起草记忆条目（失败和中止的项目用 `tarlab memory draft` 补写），你用 `tarlab memory drafts/accept/reject` 逐条确认后才入库；每条都写明来自哪个项目、哪些工单的账本事件、哪些文件（带哈希）。记忆只是线索：论文里的数字和引用必须来自本项目的结果和真实文献。被后来的结果推翻的条目用 `tarlab memory retire <id> --reason ...` 标为过时，`delete` 真正删除。手工改坏的条目文件会被跳过，不影响其余记忆，平台会告诉你哪些文件要修；多出来的字段会被忽略并保留。从一篇论文出发的项目，复现工单（交付物路径都含 `reproduction`）不等选题审批，选题审批定的是改进方向。
 - **AI 使用声明和决策简报**：`tarlab disclose <项目> [--format generic|paper|thesis]` 只从账本生成声明：每个模型做了哪些环节、多少工单和 token、哪些决定是你做的（含超时默认）、哪些 AI 审查你没采纳及理由、封存核对和审稿；同时写出 `ai_disclosure.json` 和证据文件 `ai_disclosure_evidence.jsonl`（相关账本事件）。指纹列的是证据文件和论文文件的 SHA-256，并注明证据取自账本第几条事件为止，可以从账本重新生成证据文件核对；账本本身一直在追加，所以不给它算指纹。引用核验不记入账本，声明里会说明要附上 `tarlab refs check` 的输出。立项书的 `digest_hours`（默认 24，0 关闭）控制决策简报：到时间就汇总进展、花费、异常和等你决定的事发给你，没有新内容也没有待决事项就不发。
 - **不只从一个想法开始**：`tarlab new <目录> "<说明>" --from paper|review|novelty|shelved --input <文件、目录、URL 或 arXiv 号>`。`paper` 先复现再改进（`reports/reproduction.md`），`review` 按审稿意见补实验、改论文（`reports/review_response.md`），`novelty` 只做查新（`reports/novelty_report.md`，是给查新员的草稿），`shelved` 把旧项目目录整理成 `inputs/shelved_project.md`（立项书、工单和结果、结束原因、它的记忆条目），先写复盘和继续或放弃的建议。输入文件复制到 `workspace/inputs/`。
@@ -194,6 +201,8 @@ uv run tarlab memory recall "小型世界模型的规划预算"     # 模型挑�
 uv run tarlab memory profile --set profile.md          # 研究者画像；不带参数是查看
 uv run tarlab memory import ~/code/old-project notes.md --note "去年的门钥匙实验"
 uv run tarlab memory drafts [<项目>]                   # 记忆草稿（不带项目是导入的）；accept/reject/draft
+uv run tarlab memory share <条目>                      # 移进课题组记忆（需要 TARLAB_GROUP_MEMORY_DIR）；unshare 收回
+uv run tarlab memory onboard "轻量世界模型" --out 入门简报.md
 uv run tarlab disclose <项目> --format thesis          # 从账本导出 AI 使用声明和证据
 uv run tarlab eval trust --out trust.json              # 可信功能评测集
 ```

@@ -25,5 +25,7 @@
 - The research memory (`$TARLAB_MEMORY_DIR`, default `$XDG_DATA_HOME/tar-lab/memory`) holds the owner's private
   research and lives outside the repository; never copy entries, the profile or imports into the repo. Tests get a
   temporary memory directory from `tests/conftest.py`; the memory evaluation uses synthetic data only.
+  A group's shared memory (`$TARLAB_GROUP_MEMORY_DIR`) is a second directory read beside it; who may read and write
+  is the file system's business, so never present the store's author rules as access control.
 - Remote GPU machines (`tar_lab/remote`, `remote.toml`): tests drive the same transport through `bash -c` against a
   local directory (`tests/test_remote.py`), never real SSH. Hosts log in with SSH keys only; never store passwords.
