@@ -219,3 +219,37 @@ def test_cli_share_unshare_group_profile_and_accept_share(
     monkeypatch.delenv("TARLAB_GROUP_MEMORY_DIR")
     assert main(["memory", "share", eid]) == 1
     assert "TARLAB_GROUP_MEMORY_DIR" in capsys.readouterr().err
+
+
+def test_absorbing_another_memory_keeps_ids_and_adds_nothing_twice(tmp_path: Path) -> None:
+    ann, bo = Memory(tmp_path / "ann", user="ann"), Memory(tmp_path / "bo", user="bo")
+    a1, a2 = add(ann, "扩散世界模型在 8 GB 上训不动"), add(ann, "MiniGrid 基线配置", "config")
+    ann.retire(a2, "换了新版本环境")
+    ann.set_profile("- ann 的画像")
+    b1 = add(bo, "bo 自己的条目")
+    got = bo.absorb(tmp_path / "ann")
+    assert sorted(got["added"]) == sorted([a1, a2]) and got["same"] == got["differs"] == []
+    taken = bo.get(a2)
+    assert taken.author == "ann" and taken.status == "stale" and taken.scope == "private"
+    assert taken.created == ann.get(a2).created and bo.profile() == ""  # entries only
+    second = bo.absorb(tmp_path / "ann")
+    assert sorted(second["same"]) == sorted([a1, a2]) and second["added"] == []
+    # The same id with other content: ours is kept and the difference reported.
+    ann.retire(a1, "后来在 24 GB 上跑通了")
+    again = bo.absorb(tmp_path / "ann")
+    assert again["differs"] == [a1] and bo.get(a1).status == "active"
+    assert {e.id for e in bo.entries()} == {a1, a2, b1}
+
+    export = tmp_path / "ann.jsonl"
+    export.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in ann.export())
+                      + "not json\n" + json.dumps({"id": "x", "kind": "lesson", "title": "t",
+                                                    "text": "x"}) + "\n")
+    cy = Memory(tmp_path / "cy", group=tmp_path / "group", user="cy")
+    got = cy.absorb(export, "group")
+    assert len(got["added"]) == 2 and len(got["skipped"]) == 2
+    shared = Memory(tmp_path / "dee", group=tmp_path / "group", user="dee").get(a1)
+    assert shared.scope == "group" and shared.author == "ann"  # the author stays
+    with pytest.raises(ValueError, match="is this memory"):
+        cy.absorb(tmp_path / "group")
+    with pytest.raises(ValueError, match="not a memory directory"):
+        cy.absorb(tmp_path / "nowhere")

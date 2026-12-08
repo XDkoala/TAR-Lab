@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from tar_lab.core.workorder import Usage, WorkResult
-from tar_lab.memory import tidy
+from tar_lab.memory import recall, tidy
 from tar_lab.memory.store import Memory
 from tar_lab.orchestration import projects
 from tests.orchestration.test_lab import FakeModel, approve_topic, decision, make_lab, order
@@ -251,3 +251,60 @@ def test_cli_stats_tidy_drafts_and_accept(tmp_path: Path, monkeypatch: pytest.Mo
     assert cli.main(["memory", "list", "--all"]) == 0
     assert a in capsys.readouterr().out
     assert cli.main(["memory", "reject", draft["draft_id"]]) == 1  # no longer pending
+
+
+# ---- a memory too large to hand over whole -------------------------------------------------
+
+def test_a_large_memory_is_searched_with_the_works_keywords_in_both_languages(
+        tmp_path: Path) -> None:
+    mem = Memory(tmp_path / "mem")
+    wanted = mem.add("failure", "长时域想象没有提升样本效率", "想象步长从 15 加到 50 没有用",
+                     {"title": "旧课题"}, (), ["想象步长"]).id
+    for n in range(85):
+        mem.add("lesson", f"note {n} on horizon tuning", f"unrelated detail {n}",
+                {"title": "filler"})
+    assert mem.large()
+    query = "imagination horizon for world models"
+    assert wanted not in {e.id for e in mem.candidates(query)}  # no shared words
+    assert wanted in {e.id for e in mem.candidates(query, also="想象步长 世界模型")}
+
+    class Model:
+        def __init__(self, fail: bool = False) -> None:
+            self.fail, self.schemas = fail, list[Any]()
+
+        def ask(self, prompt: str, schema: dict[str, Any], **_: Any
+                ) -> tuple[dict[str, Any], Usage]:
+            self.schemas.append(schema)
+            if schema is recall.EXPAND_SCHEMA:
+                if self.fail:
+                    raise RuntimeError("quota")
+                keys = [line.split('"')[1] for line in prompt.splitlines()
+                        if line.startswith("<work key=")]
+                return {"queries": [{"key": k, "keywords": ["想象步长", "world model"]}
+                                    for k in keys]}, Usage(4, 0, 2)
+            listed = wanted in prompt
+            if schema is recall.PICK_SCHEMA:
+                return {"picks": [{"id": wanted, "why": "same idea"}] if listed else []
+                        }, Usage(10, 0, 1)
+            keys = [line.split('"')[1] for line in prompt.splitlines()
+                    if line.startswith("<work key=")]
+            return {"queries": [{"key": k, "picks": [{"id": wanted, "why": "same idea"}]
+                                 if listed else []} for k in keys]}, Usage(10, 0, 1)
+
+    model = Model()
+    got = recall.pick(model, mem, query, 5, cwd=tmp_path, log_dir=tmp_path)
+    assert [e.id for e in got.entries] == [wanted] and got.usage.total_tokens == 17
+    assert got.record()["expanded"] == "想象步长 world model"
+    assert model.schemas == [recall.EXPAND_SCHEMA, recall.PICK_SCHEMA]
+    many, usage = recall.pick_many(model, mem, {"o1": query, "o2": "note 3"}, 5,
+                                   cwd=tmp_path, log_dir=tmp_path)
+    assert [e.id for e in many["o1"].entries] == [wanted] and usage.total_tokens == 17
+    # When the keywords cannot be had, the work's own words are searched, as before.
+    plain = recall.pick(Model(fail=True), mem, query, 5, cwd=tmp_path, log_dir=tmp_path)
+    assert plain.entries == [] and plain.error == "" and "expanded" not in plain.record()
+    # A small memory is handed over whole: no extra call.
+    small = Memory(tmp_path / "small")
+    eid = small.add("lesson", "想象步长", "x", {"title": "p"}).id
+    quiet = Model()
+    recall.pick(quiet, small, query, 5, cwd=tmp_path, log_dir=tmp_path)
+    assert quiet.schemas == [recall.PICK_SCHEMA] and eid

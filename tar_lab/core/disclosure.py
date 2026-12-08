@@ -40,6 +40,7 @@ _STAGES = {"researcher": ("文献调研与新颖性检查", "literature survey a
            "main": ("规划、派工与验收（主 Agent）", "planning, dispatch and acceptance (main agent)")}
 EVIDENCE_KINDS = frozenset({
     "project.created", "project.charter", "project.charter_changed", "project.finished",
+    "project.derived",
     "intake.questions", "intake.answers", "intake.draft", "pi.decision", "pi.memory",
     "order.created", "order.finished", "order.reassigned", "user.question", "user.reply",
     "lab.human_input", "lab.human_review_answer", "user.override", "eval.sealed",
@@ -166,6 +167,10 @@ def collect(events: Sequence[Event], orders: Mapping[str, OrderState],
                         if e.kind == "memory.used" for u in e.payload["uses"]],
         "profile_versions": [e.payload["sha256"] for e in events
                              if e.kind == "memory.profile"],
+        "parent_projects": next(([{"title": p["title"], "root": p["root"], "files": p["files"],
+                                   "manifest_sha256": p["manifest_sha256"]}
+                                  for p in e.payload["parents"]]
+                                 for e in reversed(events) if e.kind == "project.derived"), []),
         "reference_check_recorded": False,  # `tarlab refs check` runs outside the ledger
     }
     return {"tools": tools, "human_decisions": decisions, "agent_charter_changes": agent_changes,
@@ -295,6 +300,14 @@ def _check_lines(data: Mapping[str, Any], zh: bool) -> list[str]:
                       "- reviews by the writer's model family: ")
                      + ", ".join(c["same_family_reviews"]))
     lines.append(f"- {'文献检索调用' if zh else 'literature tool calls'}: {c['literature_calls']}")
+    for p in c.get("parent_projects", []):
+        lines.append(f"- 本项目延续自早先的项目“{p['title'] or p['root']}”，继承了其中 {p['files']} 个文件"
+                      f"（清单 SHA-256 {p['manifest_sha256'][:12]}）；那个项目里 AI 的使用见它自己的声明。"
+                      if zh else
+                      f"- this project continues the earlier project \"{p['title'] or p['root']}\" "
+                      f"and inherited {p['files']} of its files (manifest SHA-256 "
+                      f"{p['manifest_sha256'][:12]}); the use of AI in that project is in its "
+                      "own statement.")
     if c.get("profile_versions"):
         lines.append(("- 提供给 Agent 的研究者画像（SHA-256）：" if zh else
                       "- research profile given to the agents (SHA-256): ")

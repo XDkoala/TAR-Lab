@@ -327,16 +327,78 @@ class Memory:
         scored.sort(key=lambda pair: -pair[0])
         return [e for _, e in scored[:limit]]
 
-    def candidates(self, query: str, limit: int = 30) -> list[Entry]:
+    def large(self) -> bool:
+        """Too many entries to hand a model all of them (see ``WHOLE_MEMORY``)."""
+        return len(self.entries()) > WHOLE_MEMORY
+
+    def candidates(self, query: str, limit: int = 30, also: str = "") -> list[Entry]:
         """What a model picks from for ``query``: the whole memory while it is small (see
-        ``WHOLE_MEMORY``), else the best keyword matches."""
+        ``WHOLE_MEMORY``), else the best keyword matches of the query and of ``also`` (the
+        query's keywords in other words and languages), taken in turn."""
         entries = self.entries()
         if len(entries) <= WHOLE_MEMORY:
             return entries
-        return self.search(query, limit)
+        ranked = [self.search(q, limit) for q in (query, also) if q.strip()]
+        out: dict[str, Entry] = {}
+        for i in range(limit):
+            for hits in ranked:
+                if i < len(hits):
+                    out.setdefault(hits[i].id, hits[i])
+        return list(out.values())
 
     def export(self) -> list[dict[str, Any]]:
         return [e.to_dict() for e in self.entries(merged=True)]
+
+    def absorb(self, source: Path, scope: str = "private") -> dict[str, list[str]]:
+        """Bring the entries of another memory (its directory, or a JSON-lines export) into
+        this one, as they are: same ids, authors and dates, so absorbing twice adds nothing.
+        An id already here is left alone and reported under ``differs`` when its content is
+        not the same. Profiles, imports and usage logs are not taken. Returns the ids
+        ``added``, ``same``, ``differs`` and the lines or files ``skipped``."""
+        where = self._dir(scope)
+        source = source.expanduser()
+        raws: list[tuple[str, Any]] = []
+        out: dict[str, list[str]] = {"added": [], "same": [], "differs": [], "skipped": []}
+        if source.is_dir():
+            if source.resolve() in {d.resolve() for _, d in self._dirs()}:
+                raise ValueError(f"{source} is this memory")
+            for path in sorted(source.glob("m*.json")):
+                try:
+                    raws.append((path.name, json.loads(path.read_text(encoding="utf-8"))))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    out["skipped"].append(f"{path.name}: {exc}")
+        elif source.is_file():
+            for n, line in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):
+                if line.strip():
+                    try:
+                        raws.append((f"line {n}", json.loads(line)))
+                    except json.JSONDecodeError as exc:
+                        out["skipped"].append(f"line {n}: {exc}")
+        else:
+            raise ValueError(f"{source}: not a memory directory or an export file")
+        mine = {e.id: e for e in self.entries(merged=True)}
+        content = ("kind", "title", "text", "tags", "status", "stale_reason")
+        for label, raw in raws:
+            try:
+                entry = Entry.from_dict(raw)
+                if not re.fullmatch(r"m[0-9a-f]{8,}", entry.id) or entry.kind not in KINDS:
+                    raise ValueError("not a memory entry")
+            except ValueError as exc:
+                out["skipped"].append(f"{label}: {exc}")
+                continue
+            if (have := mine.get(entry.id)) is not None:
+                same = all(getattr(have, f) == getattr(entry, f) for f in content)
+                out["same" if same else "differs"].append(entry.id)
+                continue
+            # Its sources point into the other memory's owner's files.
+            placed = replace(entry, scope=scope, merged_into="")
+            if scope == "group":
+                placed = self._for_group(placed, datetime.now(UTC).isoformat(timespec="seconds"))
+            where.mkdir(parents=True, exist_ok=True)
+            self._write(placed)
+            mine[entry.id] = placed
+            out["added"].append(entry.id)
+        return out
 
     # ---- how the entries are used -----------------------------------------------------
 

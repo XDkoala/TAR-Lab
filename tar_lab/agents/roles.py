@@ -113,6 +113,8 @@ def render_prompt(order: WorkOrder, *, resume: bool = False,
     ]
     if order.inputs:
         lines += ["", "## Inputs", *[f"- {i}" for i in order.inputs]]
+    if order.params.get("parents"):
+        lines += ["", "## Parent projects", str(order.params["parents"])]
     if order.params.get("profile"):
         lines += ["", str(order.params["profile"])]
     if order.params.get("memory"):

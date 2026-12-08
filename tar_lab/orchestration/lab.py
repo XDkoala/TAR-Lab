@@ -53,6 +53,7 @@ from tar_lab.remote.transport import Transport
 
 from . import remote_lab
 from .kernel import Kernel
+from .lineage import RULES as PARENT_RULES
 from .notify import ConsoleNotifier, NotificationError, Notifier
 from .remote_lab import REMOTE_ROLES
 
@@ -303,6 +304,16 @@ class Lab:
                                       last.get("inputs", [])) != (idea, entry, list(inputs))):
             self.ledger.append("project.created", None,
                                {"idea": idea, "entry": entry, "inputs": list(inputs)})
+
+    def derive(self, parents: Sequence[Mapping[str, Any]]) -> None:
+        """Record the projects this one continues (``lineage.inherit``'s records); a repeat
+        of the same parents is a no-op."""
+        if parents and self.parents() != list(parents):
+            self.ledger.append("project.derived", None, {"parents": list(parents)})
+
+    def parents(self) -> list[dict[str, Any]]:
+        derived = self._events("project.derived")
+        return list(derived[-1].payload["parents"]) if derived else []
 
     def intake(self) -> IntakeView:
         """Where the intake stands, from the events of its current round."""
@@ -1349,6 +1360,8 @@ class Lab:
             self._attach_memory(oid, o, extra)
         if role in PROFILE_ROLES and (profile := self._used_profile()):
             extra["profile"] = profile
+        if self.parents():
+            extra["parents"] = PARENT_RULES
         return WorkOrder(oid, role, executor, o["goal"], tuple(o["deliverables"]),
                          o["acceptance"], Limits(int(minutes * 60)), inputs=tuple(o["inputs"]),
                          params={**extra, **(params or {})})
@@ -1900,6 +1913,10 @@ class Lab:
                 what = e.payload.get("file") or compact(e.payload.get("text", ""), 400)
                 lines.append(f"- {e.payload['point']} ({e.payload['source']}): {what}; "
                              f"review `{HUMAN_REVIEW_DIR}/{e.payload['point']}-{e.seq}.md`; {state}")
+        if (parents := self.parents()):
+            lines += ["## Parent projects", PARENT_RULES, *(
+                f"- `{p['dir']}/`: {p['title'] or p['root']} ({p['status']}; {p['files']} "
+                f"files inherited, {p['skipped']} left out)" for p in parents)]
         if (profile := self._used_profile()):
             lines += [profile]
         recalled = [e for e in self._events("memory.recalled") if e.payload.get("text")]

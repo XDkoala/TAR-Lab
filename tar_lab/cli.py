@@ -238,6 +238,13 @@ def _lab_command(args: argparse.Namespace) -> int:
 
         inputs = projects.attach_inputs(args.project, args.entry, args.input, lab.memory) \
             if args.input else []
+        if args.parent:
+            dirs, records = projects.inherit_parents(args.project, args.parent, lab.memory)
+            inputs = [*inputs, *dirs]
+            lab.derive(records)
+            for r in records:
+                print(f"Inherited {r['files']} files from {r['title'] or r['root']} "
+                      f"({r['skipped']} left out; see {r['dir']}/manifest.json).")
         told: list[str] = []
 
         def ask(q: Question) -> str:
@@ -469,6 +476,14 @@ def build_parser() -> argparse.ArgumentParser:
     new.add_argument("--input", action="append", default=[],
                      help="what it starts from: a file, a directory, a URL or arXiv id, or "
                           "the shelved project's directory (repeatable)")
+    new.add_argument("--parent", action="append", default=[], type=Path,
+                     help="an earlier project this one continues: its reports, code and "
+                          "small results are inherited read-only (repeatable)")
+    lin = groups.add_parser("lineage", help="which projects continue which: the projects in "
+                                            "the given directories and their ancestors")
+    lin.add_argument("paths", type=Path, nargs="+",
+                     help="projects, or directories that hold projects")
+    lin.add_argument("--json", action="store_true")
     sub = groups.add_parser("submit", help="hand in your own document for an approval point "
                                            "(a reviewer checks it before the gated work)")
     sub.add_argument("project", type=Path)
@@ -523,6 +538,11 @@ def build_parser() -> argparse.ArgumentParser:
     mem.add_parser("delete", help="delete an entry").add_argument("id")
     mem.add_parser("export", help="all entries as JSON lines").add_argument(
         "file", type=Path, nargs="?")
+    mem_absorb = mem.add_parser("absorb", help="bring in the entries of another memory: its "
+                                               "directory, or a file written by `export`")
+    mem_absorb.add_argument("source", type=Path)
+    mem_absorb.add_argument("--share", action="store_true",
+                            help="into the group's memory instead of your own")
     mem.add_parser("drafts", help="drafts waiting for you: a project's, or (without a "
                                   "project) those of your imports and merges").add_argument(
         "project", type=Path, nargs="?")
@@ -960,6 +980,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print("Sent.")
         return 0
+    if args.group == "lineage":
+        from .orchestration import lineage
+
+        try:
+            nodes = projects.lineage(args.paths)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        if args.json:
+            _print_json(nodes)
+        else:
+            print(lineage.render(nodes))
+        return 0
     if args.group in ("new", "run", "status", "inbox", "reply", "resume", "say", "pause", "submit",
                       "stop"):
         return _lab_command(args)
@@ -1045,6 +1078,18 @@ def _memory_command(args: argparse.Namespace) -> int:
             if out["conflicts"]:
                 print("Contradictions are yours to settle: `tarlab memory retire <id> --reason "
                       "...` marks the one that no longer holds.")
+        elif args.command == "absorb":
+            absorbed = memory.absorb(args.source, "group" if args.share else "private")
+            print(f"{len(absorbed['added'])} entries added, {len(absorbed['same'])} already here, "
+                  f"{len(absorbed['differs'])} here with other content, {len(absorbed['skipped'])} "
+                  "skipped.")
+            for i in absorbed["differs"]:
+                print(f"differs (yours kept): {i}")
+            for line in absorbed["skipped"]:
+                print(f"skipped: {line}")
+            if absorbed["added"]:
+                print("`tarlab memory tidy` looks for duplicates and contradictions among "
+                      "the entries.")
         elif args.command == "share":
             print(f"Now in the group's memory ({memory.group}):\n{memory.share(args.id).line()}")
         elif args.command == "unshare":

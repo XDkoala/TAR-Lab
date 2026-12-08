@@ -175,7 +175,20 @@ def attach_inputs(root: Path, entry: Entry, inputs: Sequence[str],
     return rels
 
 
-def shelved_summary(old_root: Path, memory: Memory | None = None) -> str:
+def inherit_parents(root: Path, parents: Sequence[str | Path],
+                    memory: Memory | None = None) -> tuple[list[str], list[dict[str, Any]]]:
+    """Copy what the parent projects hand down into ``workspace/inputs/parents/`` (see
+    ``lineage``); returns the workspace-relative directories and the records for the
+    ledger (``Lab.derive``)."""
+    from . import lineage
+
+    records = lineage.inherit(root, [Path(p) for p in parents],
+                              lambda old: shelved_summary(old, memory, "Parent project"))
+    return [r["dir"] for r in records], records
+
+
+def shelved_summary(old_root: Path, memory: Memory | None = None,
+                    heading: str = "Shelved project") -> str:
     """What a shelved project did, from its ledger, plus its research-memory entries."""
     ledger = Ledger(Project(old_root).ledger_path)
     try:
@@ -184,7 +197,7 @@ def shelved_summary(old_root: Path, memory: Memory | None = None) -> str:
     finally:
         ledger.close()
     charters = [e for e in events if e.kind in ("project.charter", "project.charter_changed")]
-    lines = [f"# Shelved project: {old_root}", ""]
+    lines = [f"# {heading}: {old_root}", ""]
     if charters:
         c = Charter.from_dict(charters[-1].payload["charter"])
         lines += ["## Charter", f"- title: {c.title}", f"- goal: {c.goal}",
@@ -236,6 +249,7 @@ def project_json(lab: Lab) -> dict[str, Any]:
         "project": str(lab.kernel.project.root),
         "title": charter.title if charter else None,
         "status": lab.status() or "active",
+        "parents": lab.parents(),
         "intake": None if charter else lab.intake().to_dict(),
         "spent_usd": round(lab.spend().usd, 4),
         "budget_usd": charter.budget_usd if charter else None,
@@ -271,18 +285,32 @@ def _lab(root: Path) -> Iterator[Lab]:
         lab.ledger.close()
 
 
-def create(root: Path, idea: str, entry: Entry = "idea",
-           inputs: Sequence[str] = ()) -> dict[str, Any]:
+def create(root: Path, idea: str, entry: Entry = "idea", inputs: Sequence[str] = (),
+           parents: Sequence[str | Path] = ()) -> dict[str, Any]:
     """A new project at ``root`` with ``idea``; the intake waits for ``advance``. ``entry``
     and ``inputs``: where it starts from (a paper, reviews, a novelty search, a shelved
-    project; see ``attach_inputs``)."""
+    project; see ``attach_inputs``). ``parents``: earlier projects it continues, whose
+    reports, code and small results it inherits (see ``lineage``)."""
     if (Project(root).ledger_path).exists():
         raise ValueError(f"{root} is already a project")
+    for parent in parents:  # before anything is created
+        if not Project(Path(parent).expanduser()).ledger_path.is_file():
+            raise ValueError(f"{parent} is not a project (no ledger.sqlite)")
     init_project(root)
     with _lab(root) as lab:
         rels = attach_inputs(root, entry, inputs, lab.memory) if inputs else []
-        lab.submit_idea(idea, entry, rels)
+        dirs, records = inherit_parents(root, parents, lab.memory) if parents else ([], [])
+        lab.submit_idea(idea, entry, [*rels, *dirs])
+        lab.derive(records)
         return lab.intake().to_dict()
+
+
+def lineage(paths: Sequence[Path]) -> list[dict[str, Any]]:
+    """The projects in ``paths`` (projects, or directories of projects) and the projects
+    they descend from, each with its ``parents``."""
+    from . import lineage as graph
+
+    return graph.graph(paths)
 
 
 def intake(root: Path) -> dict[str, Any]:
