@@ -205,6 +205,13 @@ def test_collect_puts_documents_and_summaries_before_repeated_run_output(
     ('authToken: "abc123def456"', "abc123"),
     ("export WANDB_API_KEY=abcdef0123456789abcdef0123456789", "abcdef0123"),
     ("api_secret = 9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc", "9f8e7d6c"),
+    ("Authorization: Bearer abcdef1234567890abcd", "abcdef1234"),
+    ('curl -H "Authorization: Bearer abcdef1234567890abcdXYZ" https://x', "abcdef1234"),
+    ('headers = {"Authorization": "Bearer abcdef1234567890abcd"}', "abcdef1234"),
+    ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpw"),
+    ("Authorization: token 0123abcd4567efgh", "0123abcd"),
+    ("Authorization: Bearer abcdefghijklmnopqrstuv", "abcdefghij"),
+    ("Bearer 9f8e7d6c5b4a3928", "9f8e7d6c"),
 ])
 def test_mask_hides_common_ways_of_writing_secrets(text: str, secret: str) -> None:
     assert secret not in ingest.mask(text) and "[masked]" in ingest.mask(text)
@@ -214,9 +221,41 @@ def test_mask_hides_common_ways_of_writing_secrets(text: str, secret: str) -> No
     "SHA-256 26b4efff0123456789abcdef0123456789abcdef0123456789abcdef01234567 ckpt.pt",
     "commit 7faa711c0ffee0123456789abcdef0123456789", "tokenizer_model_id: Wan-AI/Wan2.1",
     "author: Zhang San", '"key": "libero_spatial"', "tokenizers==0.21.4",
+    "We froze the token embeddings and the token positions.",
+    "The server uses Basic authentication; the Bearer scheme is planned.",
 ])
 def test_mask_keeps_checksums_and_ordinary_words(text: str) -> None:
     assert ingest.mask(text) == text
+
+
+def test_bearer_keeps_its_scheme_word() -> None:
+    assert ingest.mask("Authorization: Bearer abcdef1234567890abcd") == \
+        "Authorization: Bearer [masked]"
+
+
+def test_summaries_in_a_bulk_directory_are_read(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    (root / "results").mkdir(parents=True)
+    (root / "README.md").write_text("project")
+    for i in range(12):
+        (root / "results" / f"run_{i:02d}.json").write_text(json.dumps({"acc": i}))
+    (root / "results" / "summary.json").write_text(json.dumps({"mean_acc": 0.73}))
+    (root / "results" / "README.md").write_text("runs of the ablation")
+    m = ingest.collect([root])
+    labels = {f["label"] for f in m.files}
+    assert {"results/summary.json", "results/README.md"} <= labels
+    assert "mean_acc" in m.text and "runs of the ablation" in m.text
+    assert "sample of 14 files" in m.text  # the sample is still one of the runs
+    assert "results/run_00.json" in labels
+
+
+def test_many_summary_names_in_a_bulk_directory_are_run_output(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    (root / "out").mkdir(parents=True)
+    for i in range(12):
+        (root / "out" / f"task_result_{i:02d}.json").write_text(json.dumps({"i": i}))
+    m = ingest.collect([root])
+    assert m.text.count('"i": ') == 1
 
 
 def test_notebooks_are_read_without_their_outputs(tmp_path: Path) -> None:
