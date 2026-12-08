@@ -104,6 +104,8 @@ def render_prompt(order: WorkOrder, *, resume: bool = False,
     ]
     if order.inputs:
         lines += ["", "## Inputs", *[f"- {i}" for i in order.inputs]]
+    if order.params.get("profile"):
+        lines += ["", str(order.params["profile"])]
     if order.params.get("memory"):
         lines += ["", str(order.params["memory"])]
     if order.params.get("independence"):

@@ -60,6 +60,8 @@ CHANGE_SCHEMA = _obj({"field": {"type": "string", "enum": list(CHARTER_FIELDS)},
 MEMORY_SCHEMA = _obj({"kind": {"type": "string", "enum": list(MEMORY_KINDS)},
                       "title": _STR, "text": _STR, "tags": _STRS, "evidence": _STRS})
 MEMORIES_SCHEMA = _obj({"memories": {"type": "array", "items": MEMORY_SCHEMA}})
+# Which memory entries shaped a decision, and how (requirements §10: the memory must be used).
+MEMORY_USE_SCHEMA = _obj({"id": _STR, "how": _STR})
 DECISION_SCHEMA = _obj({
     "rationale": _STR,
     "message_to_user": _STR,
@@ -70,6 +72,7 @@ DECISION_SCHEMA = _obj({
     "finish": {"type": "boolean"},
     "final_summary": _STR,
     "memories": {"type": "array", "items": MEMORY_SCHEMA},
+    "memory_used": {"type": "array", "items": MEMORY_USE_SCHEMA},
 })
 # The dispatcher's answer: a decision plus why the main agent must take over ("" if not).
 DISPATCH_SCHEMA = _obj({**DECISION_SCHEMA["properties"], "escalate": _STR})
@@ -117,9 +120,15 @@ Rules:
   experiment-plan, claims and final-paper approvals) or submits a document, the platform has a reviewer check it before the gated
   work may start, and asks the user whether to adopt the review ("## Human input" in the
   state). Wait for that; do not argue the same point again afterwards.
-- Research memory: what earlier projects learned is listed under "## Research memory" when
-  relevant. Use it as leads (what failed, what can be reused), never as evidence: numbers and
-  citations must come from this project's results and real papers. When you finish, fill
+- Research memory: the user's own profile is under "## The user's research profile" and
+  what earlier projects and the user's material taught is listed under "## Research memory"
+  when relevant (with why it is relevant). Use it as leads (what failed, what can be reused,
+  which direction the user already gave up), never as evidence: numbers and citations must
+  come from this project's results and real papers. Build on the user's own work and
+  resources where they fit, and do not send the project down a path an entry records as
+  failed without saying what is different this time. In `memory_used`, list each entry (by
+  id) that shaped this decision and how, in one sentence; leave it empty when none did (do
+  not list entries you merely read). When you finish, fill
   `memories` with what a later project should know: decisions and why, failed experiments
   and negative results, reusable baselines, configs and scripts with their sources and
   licenses, review feedback, pitfalls. Each entry names its `evidence` (order ids, paths).
@@ -135,7 +144,10 @@ Rules:
 - The budget is enforced: at 80 % the user is warned; at 100 % new orders are held and the
   platform asks the user whether to raise it.
 - Work orders run inside `workspace/`; give them paths relative to it. The user expects:
-  `reports/survey.md`, `reports/topic_report.md` (candidates, review, recommendation; this is
+  `reports/survey.md`, `reports/topic_report.md` (candidates, review, recommendation, and,
+  when the research memory or profile lists related work, a section "Relation to the user's
+  earlier work": what each candidate reuses, which recorded failures it avoids and how it
+  differs from directions the user gave up; this is
   what the user approves when "topic" is an approval point), code and `results/`,
   `reports/analysis.md`, `paper/main.pdf`, and `reports/final_review.md`.
 - Review happens twice: a topic review right after the candidates, and a final review of
@@ -235,6 +247,7 @@ class Decision:
     charter_changes: tuple[dict[str, str], ...] = ()
     escalate: str = ""  # dispatcher only
     memories: tuple[dict[str, Any], ...] = ()
+    memory_used: tuple[dict[str, str], ...] = ()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Decision:
@@ -242,14 +255,14 @@ class Decision:
                    bool(data["finish"]), data["final_summary"],
                    data.get("message_to_user", ""), tuple(data.get("cancel_orders", ())),
                    tuple(data.get("charter_changes", ())), data.get("escalate", ""),
-                   tuple(data.get("memories", ())))
+                   tuple(data.get("memories", ())), tuple(data.get("memory_used", ())))
 
     def to_dict(self) -> dict[str, Any]:
         return {"rationale": self.rationale, "message_to_user": self.message_to_user,
                 "orders": list(self.orders), "cancel_orders": list(self.cancel_orders),
                 "ask_user": list(self.ask_user), "charter_changes": list(self.charter_changes),
                 "finish": self.finish, "final_summary": self.final_summary,
-                "memories": list(self.memories)}
+                "memories": list(self.memories), "memory_used": list(self.memory_used)}
 
 
 @dataclass

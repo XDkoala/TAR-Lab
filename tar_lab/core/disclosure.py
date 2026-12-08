@@ -44,7 +44,8 @@ EVIDENCE_KINDS = frozenset({
     "order.created", "order.finished", "order.reassigned", "user.question", "user.reply",
     "lab.human_input", "lab.human_review_answer", "user.override", "eval.sealed",
     "lab.charter_proposal", "lab.charter_proposal_answer",
-    "eval.verified", "review.same_family", "memory.attached", "memory.accepted"})
+    "eval.verified", "review.same_family", "memory.attached", "memory.accepted",
+    "memory.recalled", "memory.picked", "memory.used", "memory.profile"})
 HASHED = ("paper/main.pdf", "paper/main.tex", "paper/refs.bib")
 EVIDENCE_FILE = "ai_disclosure_evidence.jsonl"
 
@@ -158,8 +159,13 @@ def collect(events: Sequence[Event], orders: Mapping[str, OrderState],
         "same_family_reviews": [e.order_id for e in events if e.kind == "review.same_family"],
         "literature_calls": sum(1 for e in events
                                 if e.kind in ("undermind.call", "literature.call")),
-        "memory_entries_used": sorted({i for e in events if e.kind == "memory.attached"
-                                       for i in e.payload["ids"]}),
+        "memory_entries_used": sorted({i for e in events
+                                       if e.kind in ("memory.attached", "memory.recalled")
+                                       for i in e.payload.get("ids", [])}),
+        "memory_uses": [{"id": u["id"], "how": u["how"]} for e in events
+                        if e.kind == "memory.used" for u in e.payload["uses"]],
+        "profile_versions": [e.payload["sha256"] for e in events
+                             if e.kind == "memory.profile"],
         "reference_check_recorded": False,  # `tarlab refs check` runs outside the ledger
     }
     return {"tools": tools, "human_decisions": decisions, "agent_charter_changes": agent_changes,
@@ -289,9 +295,16 @@ def _check_lines(data: Mapping[str, Any], zh: bool) -> list[str]:
                       "- reviews by the writer's model family: ")
                      + ", ".join(c["same_family_reviews"]))
     lines.append(f"- {'文献检索调用' if zh else 'literature tool calls'}: {c['literature_calls']}")
+    if c.get("profile_versions"):
+        lines.append(("- 提供给 Agent 的研究者画像（SHA-256）：" if zh else
+                      "- research profile given to the agents (SHA-256): ")
+                     + ", ".join(h[:12] for h in c["profile_versions"]))
     if c["memory_entries_used"]:
-        lines.append(f"- {'用到的科研记忆条目' if zh else 'research-memory entries used'}: "
+        lines.append(f"- {'提供给 Agent 的科研记忆条目' if zh else 'research-memory entries shown to the agents'}: "
                      + ", ".join(c["memory_entries_used"]))
+    for u in c.get("memory_uses", []):
+        lines.append(f"  - {'主 Agent 用到' if zh else 'used by the main agent'} {u['id']}: "
+                     f"{u['how']}")
     lines.append("- " + ("引用核验（`tarlab refs check`）不记入账本，请附上它的输出。" if zh else
                          "The reference check (`tarlab refs check`) is not recorded in the "
                          "ledger; attach its output."))

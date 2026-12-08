@@ -7,6 +7,7 @@ idempotently in case the loop died halfway through applying it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -44,7 +45,8 @@ from tar_lab.core.workorder import Limits, Usage, WorkOrder
 from tar_lab.i18n import pick
 from tar_lab.integrations.ai_scientist.task import task_problems
 from tar_lab.integrations.cli_agents.process import quota_error
-from tar_lab.memory.store import Memory
+from tar_lab.memory import recall
+from tar_lab.memory.store import Memory, profile_brief
 from tar_lab.memory.store import brief as memory_brief
 
 from .kernel import Kernel
@@ -134,6 +136,8 @@ OWN = "我自己给出（写在冒号后面）："
 OWN_EN = "My own (write it after the colon):"
 MEMORY_RECALL = 5
 MEMORY_PER_ORDER = 3
+# Roles whose orders get the user's research profile (topic, design, writing and review work).
+PROFILE_ROLES = frozenset({"researcher", "designer", "writer", "reviewer"})
 _MATERIAL_LABELS = {"evidence": ("证据", "Evidence"), "risks": ("风险", "Risks"),
                     "recommendation": ("推荐", "Recommendation"),
                     "objections": ("AI 的反对意见", "Objections")}
@@ -343,7 +347,7 @@ class Lab:
         if self.check_requirements and view.state in ("asking", "drafting"):
             self._capabilities()
         if view.state == "asking":
-            brief = "\n\n".join(filter(None, (self._venue_brief(view.idea),
+            brief = "\n\n".join(filter(None, (self._venue_brief(view.idea), self._profile(),
                                                self._recall(view.idea))))
             (questions, usage), model = self._call_main(
                 lambda a: a.intake_questions(view.idea, pi_dir / "intake-questions", brief,
@@ -362,7 +366,8 @@ class Lab:
             notes = [(Question("feedback", "The user's feedback on the previous charter draft",
                                (), ""), text) for text in view.feedback]
             brief = "\n\n".join(filter(None, (
-                self._latest_venue_brief() or self._venue_brief(view.idea), view.memory)))
+                self._latest_venue_brief() or self._venue_brief(view.idea), self._profile(),
+                view.memory)))
             (charter, usage), model = self._call_main(
                 lambda a: a.draft_charter(view.idea, [*answers, *notes],
                                           pi_dir / "intake-charter", brief, view.entry))
@@ -402,12 +407,63 @@ class Lab:
         it found, so the user sees it and the drafts can use it."""
         if self.memory is None:
             return ""
-        hits = self.memory.search(idea, MEMORY_RECALL)
-        text = memory_brief(hits)
-        self.ledger.append("memory.recalled", None, {"query": idea[:2000],
-                                                     "ids": [e.id for e in hits], "text": text})
+        agent = self._picker()
+        n = len(self._events("memory.recalled")) + 1
+        got = recall.pick(agent.model, self.memory, idea, MEMORY_RECALL,
+                          cwd=self.kernel.project.root,
+                          log_dir=self.kernel.project.root / "pi" / f"memory-recall-{n:03d}")
+        text = memory_brief(got.entries, why=got.why)
+        self.ledger.append("memory.recalled", None, {
+            "query": idea[:2000], **got.record(), "text": text,
+            **self._pick_usage(got.usage, agent)})
         self._memory_problems()
         return text
+
+    def _picker(self) -> MainAgent:
+        """Who picks memory entries: the cheaper dispatcher when there is one."""
+        if self.dispatcher is not None and _executor_of(self.dispatcher) not in \
+                self.kernel.unavailable():
+            return self.dispatcher
+        return self._main()
+
+    @staticmethod
+    def _pick_usage(usage: Usage, agent: MainAgent) -> dict[str, Any]:
+        return {"usage": asdict(usage), "model": _model_of(agent)} if usage.total_tokens else {}
+
+    def _profile(self) -> str:
+        """The user's research profile as a prompt section. Each version used is recorded
+        (text and hash), so the ledger shows what the agents were told."""
+        if self.memory is None:
+            return ""
+        text = self.memory.profile()
+        last = self._events("memory.profile")
+        if text and (not last or last[-1].payload["text"] != text):
+            self.ledger.append("memory.profile", None, {
+                "text": text, "sha256": hashlib.sha256(text.encode()).hexdigest(),
+                "path": str(self.memory.profile_path)})
+        return profile_brief(text)
+
+    def _used_profile(self) -> str:
+        last = self._events("memory.profile")
+        return profile_brief(last[-1].payload["text"]) if last else ""
+
+    def _pick_for_orders(self, seq: int, orders: Mapping[str, Mapping[str, Any]]) -> None:
+        """Pick memory entries for a decision's new orders in one call, once per decision
+        (``memory.picked``); ``_work_order`` attaches them."""
+        if self.memory is None or not orders or any(
+                e.payload["decision_seq"] == seq for e in self._events("memory.picked")):
+            return
+        agent = self._picker()
+        queries = {oid: f"{o['role']}: {o['goal']}\nDeliverables: {', '.join(o['deliverables'])}"
+                   for oid, o in orders.items()}
+        got, usage = recall.pick_many(agent.model, self.memory, queries, MEMORY_PER_ORDER,
+                                      cwd=self.kernel.project.root,
+                                      log_dir=self.kernel.project.root / "pi"
+                                      / f"memory-pick-{seq}")
+        if usage.total_tokens or any(p.entries or p.error for p in got.values()):
+            self.ledger.append("memory.picked", None, {
+                "decision_seq": seq, "orders": {k: p.record() for k, p in got.items()},
+                **self._pick_usage(usage, agent)})
 
     def _memory_problems(self) -> None:
         """Tell the user once about memory files the last search had to skip or read in part."""
@@ -583,6 +639,11 @@ class Lab:
         return self._idle()
 
     # ---- research memory ----------------------------------------------------------------
+
+    def _shown_memory(self) -> set[str]:
+        """Ids of the memory entries this project's agents were shown."""
+        return {i for e in self._events("memory.recalled", "memory.attached")
+                for i in e.payload.get("ids", [])}
 
     def _record_drafts(self, drafts: list[dict[str, Any]], seq: int | None) -> list[str]:
         start = len([d for e in self._events("memory.drafted") for d in e.payload["drafts"]])
@@ -1089,7 +1150,7 @@ class Lab:
         decision = Decision.from_dict(ev.payload["decision"])
         applied = {e.payload.get("decision_seq") for e in self._events(
             "pi.message", "project.charter_changed", "lab.cancel_applied", "memory.drafted",
-            "lab.charter_proposal")}
+            "lab.charter_proposal", "memory.used")}
         if ev.seq not in applied:
             self._apply_once(ev.seq, decision, charter)
             charter = self.charter() or charter
@@ -1104,6 +1165,11 @@ class Lab:
                    | {e.order_id for e in self._events("lab.order_rejected")}
                    | {e.payload.get("order_id") for e in self._events("user.question")})
         remaining_minutes = (charter.deadline_hours - self._elapsed_hours()) * 60
+        self._pick_for_orders(ev.seq, {
+            oid: o for i, o in enumerate(decision.orders, 1)
+            if (oid := f"o{ev.seq}-{i}-{o['role']}") not in handled
+            and o.get("kind", "work") == "work"
+            and not self._gate(autonomy.stage_of(o), charter, o)})
         for i, o in enumerate(decision.orders, 1):
             oid = f"o{ev.seq}-{i}-{o['role']}"
             if oid in handled:
@@ -1218,13 +1284,35 @@ class Lab:
         if review in ("topic", "final", "human") and (note := self._same_family(executor)):
             extra["independence"] = note
             self.ledger.append("review.same_family", oid, {"note": note})
-        if self.memory is not None and (hits := self.memory.search(o["goal"], MEMORY_PER_ORDER)):
-            extra["memory"] = memory_brief(hits)
-            self.ledger.append("memory.attached", oid, {"ids": [e.id for e in hits]})
-        self._memory_problems()
+        if self.memory is not None:
+            self._attach_memory(oid, o, extra)
+        if role in PROFILE_ROLES and (profile := self._used_profile()):
+            extra["profile"] = profile
         return WorkOrder(oid, role, executor, o["goal"], tuple(o["deliverables"]),
                          o["acceptance"], Limits(int(minutes * 60)), inputs=tuple(o["inputs"]),
                          params={**extra, **(params or {})})
+
+    def _attach_memory(self, oid: str, o: Mapping[str, Any], extra: dict[str, Any]) -> None:
+        """The entries picked for this order (``memory.picked``), else keyword matches."""
+        assert self.memory is not None
+        picked = next((e.payload["orders"][oid] for e in reversed(self._events("memory.picked"))
+                       if oid in e.payload["orders"]), None)
+        if picked is not None:
+            entries = []
+            for i in picked["ids"]:
+                try:
+                    entries.append(self.memory.get(i))
+                except (KeyError, ValueError):
+                    continue  # deleted (or broken) since it was picked
+            why = dict(picked.get("why", {}))
+        else:
+            entries, why = self.memory.search(o["goal"], MEMORY_PER_ORDER), {}
+        if entries:
+            extra["memory"] = memory_brief(entries, why=why)
+            self.ledger.append("memory.attached", oid, {
+                "ids": [e.id for e in entries], "method": picked.get("method", "model")
+                if picked else "keywords"})
+        self._memory_problems()
 
     def _model_name(self, executor: str) -> str:
         return str(getattr(self.kernel.executors.get(executor), "model", "") or executor)
@@ -1633,6 +1721,11 @@ class Lab:
                                 "requested": list(decision.cancel_orders)})
         if decision.memories:
             self._record_drafts(list(decision.memories), seq)
+        if decision.memory_used:
+            shown = self._shown_memory()
+            self.ledger.append("memory.used", None, {"decision_seq": seq, "uses": [
+                {"id": str(u.get("id", "")), "how": str(u.get("how", ""))[:1000],
+                 "shown": str(u.get("id", "")) in shown} for u in decision.memory_used]})
         if decision.charter_changes:
             direct, confirm, rejected = _classify_changes(charter, decision.charter_changes)
             if direct or rejected:
@@ -1725,9 +1818,16 @@ class Lab:
                 what = e.payload.get("file") or compact(e.payload.get("text", ""), 400)
                 lines.append(f"- {e.payload['point']} ({e.payload['source']}): {what}; "
                              f"review `{HUMAN_REVIEW_DIR}/{e.payload['point']}-{e.seq}.md`; {state}")
+        if (profile := self._used_profile()):
+            lines += [profile]
         recalled = [e for e in self._events("memory.recalled") if e.payload.get("text")]
         if recalled:
             lines += [recalled[-1].payload["text"]]
+        attached = sorted({i for e in self._events("memory.attached") for i in e.payload["ids"]}
+                          - set(recalled[-1].payload["ids"] if recalled else ()))
+        if attached:
+            lines += ["## Research-memory entries attached to work orders",
+                      f"{', '.join(attached)} (`tarlab memory show <id>`)."]
         drafts = self.memory_drafts()
         if drafts:
             pending_drafts = sum(1 for d in drafts if d["state"] == "pending")

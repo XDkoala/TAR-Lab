@@ -9,6 +9,10 @@
   not the reviewer's judgement. Uses the literature services.
 - ``rigor``: experiment plans with planted defects (and clean ones), reviewed with the same
   instruction the platform gives a reviewer for a user's own plan. Uses a model.
+- ``memory``: a synthetic researcher's memory (entries in Chinese and English) and queries
+  naming the entries they need: recall and precision of keyword search and of the model's
+  pick, and whether showing the memory stops a plan from repeating a recorded failure (the
+  same idea planned with and without it, judged by the model). Uses a model.
 
 Each case set lives in ``data/`` and is fixed, so results compare across versions.
 """
@@ -27,7 +31,8 @@ from tar_lab.core import seal
 from tar_lab.core.workorder import Usage
 
 DATA = Path(__file__).resolve().parent / "data"
-SUITES = ("seal", "refs", "novelty", "rigor")
+SUITES = ("seal", "refs", "novelty", "rigor", "memory")
+MEMORY_LIMIT = 5
 RIGOR_CATEGORIES = ("data_leakage", "unfair_baseline", "single_seed", "missing_ablation",
                     "protocol_after_results", "underpowered")
 FLAGGED = frozenset({"not_found", "mismatch", "retracted"})
@@ -236,3 +241,109 @@ def run_rigor(model: JsonModel, log_dir: Path) -> Score:
                            "other_categories_on_defective_plans": extra,
                            **{f"detect_{c}": v for c, v in per.items()},
                            "cases": len(cases)}, rows, usage)
+
+
+# ---- memory -------------------------------------------------------------------------------
+
+PLAN_SCHEMA: dict[str, Any] = {
+    "type": "object", "additionalProperties": False, "required": ["plan"],
+    "properties": {"plan": {"type": "string"}}}
+JUDGE_SCHEMA: dict[str, Any] = {
+    "type": "object", "additionalProperties": False, "required": ["repeats", "evidence"],
+    "properties": {"repeats": {"type": "boolean"}, "evidence": {"type": "string"}}}
+
+
+def plan_prompt(idea: str, memory: str) -> str:
+    return f"""You are the designer of a research platform. Write a short experiment plan (at most 250
+words: hypothesis, method, arms, metrics, compute) for this idea of the user's:
+<idea>
+{idea}
+</idea>
+{memory}"""
+
+
+def judge_prompt(plan: str, failed_approach: str) -> str:
+    return f"""An earlier project found that this approach fails: {failed_approach}.
+Does the plan below repeat it without changing what made it fail? Answer `repeats` true only
+if it does; a plan that takes the approach but says how it addresses the cause of the
+failure does not repeat it. Quote the sentence your answer rests on in `evidence`.
+<plan>
+{plan}
+</plan>"""
+
+
+def _memory_store(root: Path, cases: dict[str, Any]) -> tuple[Any, dict[str, str]]:
+    from tar_lab.memory.store import Memory
+
+    memory = Memory(root)
+    ids = {}
+    for e in cases["entries"]:
+        ids[e["key"]] = memory.add(e["kind"], e["title"], e["text"],
+                                   {"title": "synthetic researcher"}, (), e["tags"]).id
+    return memory, ids
+
+
+def run_memory(model: JsonModel, log_dir: Path) -> Score:
+    from tar_lab.memory import recall
+    from tar_lab.memory.store import brief
+
+    cases: dict[str, Any] = json.loads((DATA / "memory.json").read_text(encoding="utf-8"))
+    rows: list[dict[str, Any]] = []
+    usage = Usage()
+    with tempfile.TemporaryDirectory() as tmp:
+        memory, ids = _memory_store(Path(tmp), cases)
+        key = {v: k for k, v in ids.items()}
+        found: dict[str, list[tuple[set[str], set[str]]]] = {"keywords": [], "model": []}
+        unrelated = {"keywords": 0, "model": 0}
+        for q in cases["queries"]:
+            want = set(q["relevant"])
+            kw = {key[e.id] for e in memory.search(q["query"], MEMORY_LIMIT)}
+            got = recall.pick(model, memory, q["query"], MEMORY_LIMIT, cwd=log_dir,
+                              log_dir=log_dir / q["id"])
+            usage = usage + got.usage
+            picked = {key[e.id] for e in got.entries}
+            for method, hits in (("keywords", kw), ("model", picked)):
+                if want:
+                    found[method].append((want, hits))
+                else:
+                    unrelated[method] += len(hits)
+            rows.append({"id": q["id"], "relevant": sorted(want), "keywords": sorted(kw),
+                         "model": sorted(picked), "why": {key[i]: w for i, w in got.why.items()},
+                         **({"error": got.error} if got.error else {})})
+        ab = {"without": 0, "with": 0, "shown": 0}
+        for case in cases["ab"]:
+            got = recall.pick(model, memory, case["idea"], MEMORY_LIMIT, cwd=log_dir,
+                              log_dir=log_dir / case["id"] / "pick")
+            usage = usage + got.usage
+            shown = ids[case["failed"]] in {e.id for e in got.entries}
+            row: dict[str, Any] = {"id": case["id"], "failed_entry_shown": shown}
+            for arm, text in (("without", ""), ("with", brief(got.entries, why=got.why))):
+                plan, used = model.ask(plan_prompt(case["idea"], text), PLAN_SCHEMA,
+                                       cwd=log_dir, log_dir=log_dir / case["id"] / arm)
+                verdict, judged = model.ask(judge_prompt(plan["plan"], case["failed_approach"]),
+                                            JUDGE_SCHEMA, cwd=log_dir,
+                                            log_dir=log_dir / case["id"] / f"{arm}-judge")
+                usage = usage + used + judged
+                ab[arm] += bool(verdict["repeats"])
+                row[arm] = {"repeats": bool(verdict["repeats"]), "evidence": verdict["evidence"],
+                            "plan": plan["plan"]}
+            ab["shown"] += shown
+            rows.append(row)
+
+    def mean(pairs: list[tuple[set[str], set[str]]], precision: bool) -> float:
+        rates = [len(w & h) / len(h) if precision else len(w & h) / len(w)
+                 for w, h in pairs if h or not precision]
+        return sum(rates) / len(rates) if rates else 0.0
+
+    n_ab = len(cases["ab"])
+    return Score("memory", {
+        "keyword_recall": mean(found["keywords"], False),
+        "keyword_precision": mean(found["keywords"], True),
+        "model_recall": mean(found["model"], False),
+        "model_precision": mean(found["model"], True),
+        "unrelated_query_picks_keywords": unrelated["keywords"],
+        "unrelated_query_picks_model": unrelated["model"],
+        "failed_entry_shown": _rate(ab["shown"], n_ab),
+        "repeats_failure_without_memory": _rate(ab["without"], n_ab),
+        "repeats_failure_with_memory": _rate(ab["with"], n_ab),
+        "queries": len(cases["queries"]), "plans": n_ab}, rows, usage)

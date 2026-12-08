@@ -7,17 +7,25 @@ each names the project, ledger events and files it rests on, and one that later 
 overturn is marked stale with the reason instead of being removed.
 
 Search is keyword overlap (words, plus character pairs for Chinese and Japanese), which needs
-no model and no extra dependency.
+no model and no extra dependency; ``candidates`` widens it to the whole memory while that is
+small, so a model can pick across languages and synonyms (``tar_lab.memory.recall``).
+
+Beside the entries, ``profile.md`` is the user's own description of their research
+(directions, methods, resources, venues, what they gave up and why), handed to the main agent
+whole instead of searched. ``imports/`` holds the user's material brought in with
+``tarlab memory import``: a snapshot of what the model read, the files' hashes and the drafts
+waiting for the user (``tar_lab.memory.ingest``).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
 import secrets
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +33,12 @@ from typing import Any
 
 KINDS = ("literature", "decision", "failure", "negative_result", "baseline", "config",
          "review", "lesson")
+PROFILE = "profile.md"
+IMPORTS = "imports"
+# While the memory has at most this many entries, every entry is a candidate for the model
+# to pick from, so a query in one language finds entries written in another.
+WHOLE_MEMORY = 80
+PROFILE_LIMIT = 6000
 _WORD = re.compile(r"[a-z0-9][a-z0-9_\-]+")
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+")
 
@@ -48,6 +62,7 @@ class Entry:
     created: str = ""
     status: str = "active"  # "active" | "stale"
     stale_reason: str = ""
+    origin: str = "project"  # "project" (drafted from a project's ledger) | "user" (import)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -61,7 +76,7 @@ class Entry:
         known = ({k: v for k, v in data.items() if k in cls.__dataclass_fields__}
                  if isinstance(data, dict) else {})
         wrong = [f"`{n}` must be a string" for n in ("id", "kind", "title", "text", "created",
-                                                      "status", "stale_reason")
+                                                      "status", "stale_reason", "origin")
                  if n in known and not isinstance(known[n], str)]
         wrong += [f"`{n}` must be {what}" for n, kinds, what in (
             ("project", dict, "an object"), ("sources", list | tuple, "a list"),
@@ -77,8 +92,12 @@ class Entry:
     def line(self, width: int = 400) -> str:
         stale = f" STALE ({self.stale_reason})" if self.status == "stale" else ""
         where = self.project.get("title") or self.project.get("root", "")
+        if self.origin == "user":
+            where = f"user material: {where}"
         text = self.text if len(self.text) <= width else self.text[:width] + "…"
-        return f"- [{self.id}] {self.kind}, {where}, {self.created[:10]}{stale}: {self.title}. {text}"
+        tags = f" [{', '.join(self.tags)}]" if self.tags else ""
+        return (f"- [{self.id}] {self.kind}, {where}, {self.created[:10]}{stale}: {self.title}."
+                f"{tags} {text}")
 
 
 def tokens(text: str) -> set[str]:
@@ -102,12 +121,13 @@ class Memory:
         return self.root / f"{entry_id}.json"
 
     def add(self, kind: str, title: str, text: str, project: dict[str, str],
-            sources: Sequence[dict[str, Any]] = (), tags: Iterable[str] = ()) -> Entry:
+            sources: Sequence[dict[str, Any]] = (), tags: Iterable[str] = (), *,
+            origin: str = "project") -> Entry:
         if kind not in KINDS:
             raise ValueError(f"unknown memory kind {kind!r}; one of {', '.join(KINDS)}")
         entry = Entry(f"m{secrets.token_hex(5)}", kind, title.strip(), text.strip(),
-                      dict(project), tuple(sources), tuple(tags),
-                      datetime.now(UTC).isoformat(timespec="seconds"))
+                      dict(project), tuple(sources), tuple(t.strip() for t in tags if t.strip()),
+                      datetime.now(UTC).isoformat(timespec="seconds"), origin=origin)
         self._write(entry)
         return entry
 
@@ -141,7 +161,7 @@ class Memory:
     def entries(self, *, stale: bool = True) -> list[Entry]:
         """Every readable entry; files that cannot be read are skipped and listed in
         ``problems``, as are fields this version ignores."""
-        self.problems = []
+        self.problems = [f"warning: {w}" for w in self.warnings()]
         if not self.root.is_dir():
             return []
         found = []
@@ -193,15 +213,149 @@ class Memory:
         scored.sort(key=lambda pair: -pair[0])
         return [e for _, e in scored[:limit]]
 
+    def candidates(self, query: str, limit: int = 30) -> list[Entry]:
+        """What a model picks from for ``query``: the whole memory while it is small (see
+        ``WHOLE_MEMORY``), else the best keyword matches."""
+        entries = self.entries()
+        if len(entries) <= WHOLE_MEMORY:
+            return entries
+        return self.search(query, limit)
+
     def export(self) -> list[dict[str, Any]]:
         return [e.to_dict() for e in self.entries()]
 
+    def warnings(self) -> list[str]:
+        """Problems with where the memory lives: inside a Git work tree its entries (the
+        user's private research) could be committed and published."""
+        here = self.root.resolve()
+        repo = next((d for d in (here, *here.parents) if (d / ".git").exists()), None)
+        return [] if repo is None else [
+            (f"the memory directory {self.root} is inside the Git repository {repo}; its "
+             "entries could be committed and published. Move it (TARLAB_MEMORY_DIR) or ignore "
+             "it in that repository.")]
 
-def brief(entries: Sequence[Entry], heading: str = "Research memory") -> str:
-    """The entries as a prompt section; empty when there are none."""
+    # ---- the user's research profile --------------------------------------------------
+
+    @property
+    def profile_path(self) -> Path:
+        return self.root / PROFILE
+
+    def profile(self) -> str:
+        try:
+            return self.profile_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return ""
+
+    def set_profile(self, text: str) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp = self.profile_path.with_suffix(".tmp")
+        tmp.write_text(text.strip() + "\n", encoding="utf-8")
+        tmp.replace(self.profile_path)
+
+    # ---- imported user material -------------------------------------------------------
+
+    def record_import(self, material: str, files: Sequence[dict[str, Any]], notes: Sequence[str],
+                      drafts: Sequence[dict[str, Any]], profile_notes: str, *,
+                      title: str, paths: Sequence[str]) -> str:
+        """Keep what an import read (a snapshot, the files' hashes) with its drafts, which
+        wait for the user; returns the import id."""
+        import_id = f"i{datetime.now(UTC):%Y%m%d%H%M%S}{secrets.token_hex(2)}"
+        where = self.root / IMPORTS / import_id
+        where.mkdir(parents=True)
+        (where / "snapshot.txt").write_text(material, encoding="utf-8")
+        items = [{"draft_id": f"{import_id}-{i}", "state": "pending", "entry_id": None, **d}
+                 for i, d in enumerate(drafts, 1)]
+        if profile_notes.strip():
+            items.append({"draft_id": f"{import_id}-profile", "state": "pending",
+                          "entry_id": None, "kind": "profile", "title": "Research profile",
+                          "text": profile_notes.strip(), "tags": [], "evidence": []})
+        record = {"id": import_id, "title": title, "paths": list(paths),
+                  "created": datetime.now(UTC).isoformat(timespec="seconds"),
+                  "snapshot_sha256": hashlib.sha256(material.encode()).hexdigest(),
+                  "files": list(files), "notes": list(notes), "drafts": items}
+        self._write_import(record)
+        return import_id
+
+    def _write_import(self, record: dict[str, Any]) -> None:
+        path = self.root / IMPORTS / record["id"] / "import.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    def imports(self) -> list[dict[str, Any]]:
+        out = []
+        for path in sorted((self.root / IMPORTS).glob("i*/import.json")):
+            try:
+                out.append(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self.problems.append(f"{path.parent.name}/import.json: skipped ({exc})")
+        return out
+
+    def import_drafts(self) -> list[dict[str, Any]]:
+        return [{**d, "import": r["id"], "import_title": r["title"]}
+                for r in self.imports() for d in r["drafts"]]
+
+    def _import_draft(self, draft_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        for record in self.imports():
+            for d in record["drafts"]:
+                if d["draft_id"] == draft_id and d["state"] == "pending":
+                    return record, d
+        raise KeyError(f"no pending import draft {draft_id}")
+
+    def accept_import(self, draft_id: str, **edits: Any) -> str:
+        """Store an import draft (optionally edited: kind, title, text, tags). An entry names
+        the files its evidence points to (else all the import read) with their hashes, and
+        the snapshot; the profile draft is appended to ``profile.md``. Returns the entry id,
+        or "profile"."""
+        record, draft = self._import_draft(draft_id)
+        draft.update({k: v for k, v in edits.items() if v is not None})
+        if draft["kind"] == "profile":
+            dated = f"## From {record['title']} ({record['created'][:10]})"
+            self.set_profile("\n\n".join(filter(None, (self.profile(), dated, draft["text"]))))
+            entry_id = "profile"
+        else:
+            named = [f for f in record["files"]
+                     if any(ev and (ev == f["path"] or ev in f["path"])
+                            for ev in draft.get("evidence", []))]
+            snapshot = {"snapshot": f"{IMPORTS}/{record['id']}/snapshot.txt",
+                        "sha256": record["snapshot_sha256"]}
+            sources = [*({"file": f["path"], "sha256": f["sha256"]}
+                         for f in (named or record["files"])), snapshot]
+            entry_id = self.add(draft["kind"], draft["title"], draft["text"],
+                                {"title": record["title"], "root": ", ".join(record["paths"]),
+                                 "import": record["id"]},
+                                sources, draft.get("tags", []), origin="user").id
+        draft.update(state="accepted", entry_id=entry_id)
+        self._write_import(record)
+        return entry_id
+
+    def reject_import(self, draft_id: str) -> None:
+        record, draft = self._import_draft(draft_id)
+        draft["state"] = "rejected"
+        self._write_import(record)
+
+
+def brief(entries: Sequence[Entry], heading: str = "Research memory",
+          why: Mapping[str, str] | None = None) -> str:
+    """The entries as a prompt section (with why each is relevant, when known); empty when
+    there are none."""
     if not entries:
         return ""
+    why = why or {}
     return "\n".join([
-        (f"## {heading} (from this user's earlier projects; leads, not evidence: cite this "
-         "project's results and real papers, never the memory)"),
-        *(e.line() for e in entries)])
+        (f"## {heading} (from this user's earlier projects and material; leads, not evidence: "
+         "cite this project's results and real papers, never the memory)"),
+        *(e.line() + (f"\n  relevant because: {why[e.id]}" if why.get(e.id) else "")
+          for e in entries)])
+
+
+def profile_brief(text: str) -> str:
+    """The user's research profile as a prompt section; empty when there is none."""
+    if not text.strip():
+        return ""
+    body = text.strip()
+    if len(body) > PROFILE_LIMIT:
+        body = body[:PROFILE_LIMIT] + "…"
+    return ("## The user's research profile (written by the user: their directions, methods, "
+            "resources and earlier work; build on it, do not repeat what they gave up "
+            "without saying what is different)\n" + body)

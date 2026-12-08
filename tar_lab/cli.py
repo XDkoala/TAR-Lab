@@ -9,7 +9,7 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -469,7 +469,19 @@ def build_parser() -> argparse.ArgumentParser:
                             ).add_subparsers(dest="command", required=True)
     mem_list = mem.add_parser("list", help="every entry")
     mem_list.add_argument("--json", action="store_true")
-    mem.add_parser("search", help="entries matching a query").add_argument("query")
+    mem.add_parser("search", help="entries matching a query (keywords)").add_argument("query")
+    mem_recall = mem.add_parser("recall", help="the entries the main agent's model picks for "
+                                               "a piece of work, with why (as at intake)")
+    mem_recall.add_argument("query")
+    mem_recall.add_argument("--limit", type=int, default=5)
+    mem_import = mem.add_parser("import", help="draft entries from your own material: files, "
+                                               "documents (PDF), code repositories")
+    mem_import.add_argument("paths", type=Path, nargs="+")
+    mem_import.add_argument("--note", default="", help="what this material is (its title)")
+    mem_import.add_argument("--lang", default="Chinese", help="language of the entries")
+    mem_profile = mem.add_parser("profile", help="show your research profile, or replace it")
+    mem_profile.add_argument("--set", type=Path, metavar="FILE",
+                             help="replace it with FILE's text ('-' reads stdin)")
     mem.add_parser("show", help="one entry with its sources").add_argument("id")
     mem_retire = mem.add_parser("retire", help="mark an entry overturned by later results")
     mem_retire.add_argument("id")
@@ -477,15 +489,17 @@ def build_parser() -> argparse.ArgumentParser:
     mem.add_parser("delete", help="delete an entry").add_argument("id")
     mem.add_parser("export", help="all entries as JSON lines").add_argument(
         "file", type=Path, nargs="?")
-    mem.add_parser("drafts", help="a project's drafts waiting for you").add_argument(
-        "project", type=Path)
+    mem.add_parser("drafts", help="drafts waiting for you: a project's, or (without a "
+                                  "project) those of your imports").add_argument(
+        "project", type=Path, nargs="?")
     mem.add_parser("draft", help="let the main agent draft entries now (any project state)"
                    ).add_argument("project", type=Path)
-    for name, help_text in (("accept", "store a draft in the memory"),
-                            ("reject", "discard a draft")):
+    for name, help_text in (("accept", ("store a draft in the memory: PROJECT DRAFT_ID, or "
+                                        "an import's DRAFT_ID alone")),
+                            ("reject", "discard a draft (same arguments)")):
         cmd = mem.add_parser(name, help=help_text)
-        cmd.add_argument("project", type=Path)
-        cmd.add_argument("draft_id")
+        cmd.add_argument("target", help="the project, or an import draft id")
+        cmd.add_argument("draft_id", nargs="?")
         if name == "accept":
             cmd.add_argument("--title")
             cmd.add_argument("--text")
@@ -499,8 +513,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="command", required=True)
     ev_trust = ev.add_parser("trust", help="measure the trust features on known cases: seal "
                                            "(offline), refs and novelty (literature services), "
-                                           "rigor (main-agent model)")
-    ev_trust.add_argument("--only", action="append", choices=["seal", "refs", "novelty", "rigor"])
+                                           "rigor and memory (main-agent model)")
+    ev_trust.add_argument("--only", action="append",
+                          choices=["seal", "refs", "novelty", "rigor", "memory"])
     ev_trust.add_argument("--out", type=Path, help="write the full results as JSON")
     run = groups.add_parser("run", help="run a project until it finishes or is suspended")
     run.add_argument("project", type=Path)
@@ -966,28 +981,77 @@ def _memory_command(args: argparse.Namespace) -> int:
                 print(f"Wrote {len(memory.export())} entries to {args.file}.")
             else:
                 print(text, end="")
+        elif args.command == "recall":
+            from .memory import recall
+
+            executors = _executors()
+            model = cast(recall.JsonModel, executors[_main_executor(executors)])
+            with tempfile.TemporaryDirectory() as tmp:
+                got = recall.pick(model, memory, args.query, args.limit, cwd=Path(tmp),
+                                  log_dir=Path(tmp))
+            for e in got.entries:
+                print(e.line(300) + (f"\n  why: {got.why[e.id]}" if got.why.get(e.id) else ""))
+            if not got.entries:
+                print("Nothing relevant.")
+            if got.error:
+                print(f"warning: the model failed, keyword matches shown ({got.error})",
+                      file=sys.stderr)
+        elif args.command == "import":
+            out = projects.import_memory(args.paths, args.note, args.lang, memory)
+            cost = f"${out['usd']:.2f}" if out["usd"] is not None else "unpriced"
+            print(f"Import {out['import']} ({out['model']}, {cost}): {len(out['drafts'])} "
+                  "drafts.")
+            _print_drafts(out["drafts"])
+            print("Store or discard each: `tarlab memory accept <draft id>` / `reject`; "
+                  "`--title`/`--text` edit it first.")
+        elif args.command == "profile":
+            if args.set:
+                text = (sys.stdin.read() if str(args.set) == "-"
+                        else args.set.read_text(encoding="utf-8"))
+                memory.set_profile(text)
+                print(f"Profile written to {memory.profile_path}.")
+            else:
+                print(memory.profile() or f"No profile yet ({memory.profile_path}).")
         elif args.command == "drafts":
-            for d in projects.memory_drafts(args.project):
-                print(f"[{d['draft_id']}] {d['state']:8} {d['kind']}: {d['title']}\n  "
-                      f"{d['text'][:400]}\n  evidence: {', '.join(d['evidence']) or '-'}")
+            if args.project is None:
+                _print_drafts(memory.import_drafts())
+            else:
+                _print_drafts(projects.memory_drafts(args.project))
         elif args.command == "draft":
             drafts = projects.draft_memories(args.project)
             print(f"{len(drafts)} drafts; review them with `tarlab memory drafts "
                   f"{args.project}`.")
         elif args.command == "accept":
-            out = projects.accept_memory(args.project, args.draft_id, title=args.title,
-                                         text=args.text)
-            print(f"Stored as {out['entry_id']} in {memory.root}.")
+            if args.draft_id is None:
+                entry_id = memory.accept_import(args.target, title=args.title, text=args.text)
+            else:
+                entry_id = projects.accept_memory(Path(args.target), args.draft_id,
+                                                  title=args.title, text=args.text)["entry_id"]
+            print(f"Added to {memory.profile_path}." if entry_id == "profile"
+                  else f"Stored as {entry_id} in {memory.root}.")
         else:
-            projects.reject_memory(args.project, args.draft_id)
-            print(f"Discarded {args.draft_id}.")
+            if args.draft_id is None:
+                memory.reject_import(args.target)
+            else:
+                projects.reject_memory(Path(args.target), args.draft_id)
+            print(f"Discarded {args.draft_id or args.target}.")
     except (KeyError, ValueError) as exc:
         print(str(exc).strip("'\""), file=sys.stderr)
         return 1
     finally:
-        for problem in memory.problems:
-            print(f"warning: {memory.root}/{problem}", file=sys.stderr)
+        for problem in dict.fromkeys(memory.problems):
+            print(problem if problem.startswith("warning: ")
+                  else f"warning: {memory.root}/{problem}", file=sys.stderr)
     return 0
+
+
+def _print_drafts(drafts: Sequence[Mapping[str, Any]]) -> None:
+    for d in drafts:
+        tags = f"\n  tags: {', '.join(d.get('tags', []))}" if d.get("tags") else ""
+        print(f"[{d['draft_id']}] {d['state']:8} {d['kind']}: {d['title']}\n  "
+              f"{d['text'][:600]}{tags}\n  evidence: {', '.join(d.get('evidence', [])) or '-'}")
+    if not drafts:
+        print("No drafts.")
 
 
 def _eval_command(args: argparse.Namespace) -> int:
@@ -1004,9 +1068,10 @@ def _eval_command(args: argparse.Namespace) -> int:
             score = trust.run_novelty()
         else:
             executors = _executors()
-            model = executors[_main_executor(executors)]
+            model = cast(trust.JsonModel, executors[_main_executor(executors)])
+            run = trust.run_rigor if suite == "rigor" else trust.run_memory
             with tempfile.TemporaryDirectory() as tmp:
-                score = trust.run_rigor(cast(trust.JsonModel, model), Path(tmp))
+                score = run(model, Path(tmp))
         print(score.line())
         scores.append(score.to_dict())
     if args.out:

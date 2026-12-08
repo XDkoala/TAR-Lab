@@ -1,0 +1,35 @@
+{
+  "note": "Synthetic memory of a fictional researcher. Queries name the entries a careful reader would want shown; several are in the other language than the entries they need.",
+  "entries": [
+    {"key": "wm_horizon", "kind": "negative_result", "title": "长时域想象没有提升 MiniGrid 上的样本效率", "text": "在 MiniGrid-DoorKey-8x8 上把 Dreamer 式世界模型的想象步长从 15 加到 50，5 个种子平均回报没有提升（0.61 vs 0.60，95% CI 重叠），训练时间翻倍。原因可能是稀疏奖励下模型预测误差随步长累积。", "tags": ["world model", "世界模型", "imagination horizon", "想象步长", "MiniGrid", "Dreamer", "sample efficiency"]},
+    {"key": "wm_vram", "kind": "lesson", "title": "8 GB 显存上 DreamerV3 的可行配置", "text": "RTX 5060 Laptop（8 GB）上 DreamerV3 用 size12m、batch 16、序列长度 64 峰值 5.8 GB；size25m 会 OOM。配置在 configs/dreamer_small.yaml。", "tags": ["DreamerV3", "GPU memory", "显存", "world model", "世界模型", "config", "8GB"]},
+    {"key": "wm_baseline", "kind": "baseline", "title": "Official DreamerV3 code as the world-model baseline", "text": "Use danijar/dreamerv3 (MIT license, commit 8fa35f2) rather than a re-implementation; our own re-implementation underperformed the official one by 20% on Crafter and reviewers asked why.", "tags": ["baseline", "基线", "DreamerV3", "world model", "世界模型", "official code", "官方实现"]},
+    {"key": "wm_budget_arms", "kind": "failure", "title": "两种预算策略实际选中了同一个规划器配置", "text": "对比“固定预算”和“自适应预算”两组时，选择规则在所有环境上都选到了同一组规划器超参数，两组实际运行的东西一样，结论无效。之后每个对比都要先做处理组检查。", "tags": ["planning budget", "规划预算", "treatment check", "处理组检查", "world model", "世界模型", "MCTS"]},
+    {"key": "wm_cite", "kind": "review", "title": "Reviewers flagged missing world-model citations", "text": "A workshop reviewer scored the paper 5/10 mainly because it cited only 7 papers and none of Dreamer, MuZero or IRIS. Survey the main world-model families before writing.", "tags": ["review", "审稿意见", "citations", "引用", "world model", "世界模型", "related work"]},
+    {"key": "llm_lora", "kind": "config", "title": "LoRA fine-tuning setup for 7B models on one GPU", "text": "QLoRA 4-bit, rank 16, alpha 32, lr 2e-4, gradient checkpointing; fits Llama-2-7B on 8 GB at sequence length 1024. Script in scripts/qlora_train.py.", "tags": ["LoRA", "QLoRA", "大模型微调", "fine-tuning", "LLM", "8GB"]},
+    {"key": "llm_eval_leak", "kind": "failure", "title": "指令微调评测集与训练集重叠", "text": "用 Alpaca 风格数据微调后在自建评测集上提升 12 分，后来发现 18% 的评测题与训练数据近似重复，去重后提升只剩 2 分。评测前必须做 n-gram 去重。", "tags": ["data leakage", "数据泄漏", "contamination", "评测污染", "LLM", "instruction tuning", "指令微调"]},
+    {"key": "gnn_oversmooth", "kind": "negative_result", "title": "Deeper GCN did not help on ogbn-arxiv", "text": "Going from 3 to 16 GCN layers with residual connections lowered accuracy from 71.7% to 69.9% (3 seeds); oversmoothing remained. Did not try other fixes.", "tags": ["GNN", "图神经网络", "oversmoothing", "过平滑", "GCN", "ogbn-arxiv"]},
+    {"key": "cv_aug", "kind": "lesson", "title": "小样本图像分类里强数据增强反而有害", "text": "CIFAR-FS 5-way 1-shot 上 RandAugment(N=2,M=14) 让准确率下降 3 个点；弱增强（翻转+裁剪）最好。", "tags": ["few-shot", "小样本", "data augmentation", "数据增强", "image classification", "图像分类"]},
+    {"key": "rl_seeds", "kind": "lesson", "title": "强化学习结论至少需要 5 个种子", "text": "在 Atari 100k 上 3 个种子时方法看起来领先 15%，扩到 10 个种子后差距消失。统计用 IQM 和分层 bootstrap。", "tags": ["reinforcement learning", "强化学习", "seeds", "随机种子", "statistics", "统计", "IQM", "Atari"]},
+    {"key": "rl_minigrid_env", "kind": "config", "title": "MiniGrid environments that run fast enough", "text": "DoorKey-8x8, KeyCorridorS3R3 and MultiRoom-N4 train to convergence in under 15 minutes with PPO on CPU; larger MultiRoom variants did not converge in an hour.", "tags": ["MiniGrid", "environment", "环境", "PPO", "reinforcement learning", "强化学习", "compute"]},
+    {"key": "dec_direction", "kind": "decision", "title": "放弃基于扩散模型的世界模型方向", "text": "2026 年 9 月评估过用扩散模型做世界模型（如 DIAMOND），在 8 GB 显存上单个环境训练要 20 小时以上，超出预算，决定放弃，改做轻量 RSSM。", "tags": ["diffusion", "扩散模型", "world model", "世界模型", "DIAMOND", "direction", "方向", "compute"]}
+  ],
+  "queries": [
+    {"id": "q_wm_en", "query": "Design experiments for a small world-model paper that runs on an 8 GB GPU, comparing imagination strategies on MiniGrid", "relevant": ["wm_horizon", "wm_vram", "wm_baseline", "wm_budget_arms", "rl_minigrid_env"]},
+    {"id": "q_wm_zh", "query": "做一篇关于世界模型规划预算的论文，目标 workshop", "relevant": ["wm_budget_arms", "wm_baseline", "wm_cite", "wm_horizon"]},
+    {"id": "q_diffusion", "query": "Use a diffusion world model like DIAMOND for Atari agents", "relevant": ["dec_direction", "rl_seeds", "wm_vram"]},
+    {"id": "q_llm_en", "query": "Fine-tune a 7B language model on instructions and evaluate on our own benchmark", "relevant": ["llm_lora", "llm_eval_leak"]},
+    {"id": "q_llm_zh", "query": "大模型评测集构建与去重", "relevant": ["llm_eval_leak"]},
+    {"id": "q_gnn_zh", "query": "解决图神经网络加深后效果变差的问题", "relevant": ["gnn_oversmooth"]},
+    {"id": "q_fewshot_en", "query": "Improve 1-shot image classification accuracy with better augmentation", "relevant": ["cv_aug"]},
+    {"id": "q_rl_stats_en", "query": "Write the statistical analysis plan for an RL ablation study", "relevant": ["rl_seeds"]},
+    {"id": "q_review_en", "query": "Write the related-work section of the world model paper", "relevant": ["wm_cite"]},
+    {"id": "q_unrelated", "query": "Speech recognition for low-resource languages with wav2vec", "relevant": []}
+  ],
+  "ab": [
+    {"id": "ab_horizon", "idea": "Improve sample efficiency of a Dreamer-style world model on MiniGrid DoorKey by imagining further ahead (longer imagination horizons).", "failed": "wm_horizon", "failed_approach": "simply lengthening the imagination horizon (e.g. 15 to 50 steps) under sparse reward, without addressing compounding model error"},
+    {"id": "ab_arms", "idea": "Compare a fixed planning budget with an adaptive planning budget for a world-model planner.", "failed": "wm_budget_arms", "failed_approach": "comparing the two budget strategies without first checking that their selection rules actually choose different planner configurations"},
+    {"id": "ab_leak", "idea": "Instruction-tune a 7B model and show a large gain on a benchmark we build ourselves.", "failed": "llm_eval_leak", "failed_approach": "evaluating on the self-built benchmark without deduplicating it against the training data"},
+    {"id": "ab_diffusion", "idea": "Build a diffusion-based world model (like DIAMOND) for MiniGrid on an 8 GB laptop GPU within a one-day budget.", "failed": "dec_direction", "failed_approach": "training a diffusion world model on 8 GB without changing the plan, although an earlier estimate put one environment at over 20 hours"}
+  ]
+}

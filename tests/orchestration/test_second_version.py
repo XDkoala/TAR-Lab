@@ -414,10 +414,13 @@ def test_memory_closes_the_loop_across_projects(tmp_path: Path) -> None:
                         decision()])
     lab2, _ = make_lab(tmp_path / "b", model2, [WorkResult("done", "ok")], memory=mem)
     assert entry_id in lab2._events("memory.recalled")[0].payload["ids"]
-    assert entry_id in model2.prompts[0] and "leads, not evidence" in model2.prompts[0]
+    intake = next(p for p in model2.prompts if "intake questions" in p)
+    assert entry_id in intake and "leads, not evidence" in intake
+    assert "relevant because: fake reason" in intake  # the model's pick says why
     lab2.step()
     st = next(iter(lab2.ledger.orders().values()))
     assert entry_id in st.order.params["memory"]
+    assert lab2._events("memory.attached")[0].payload["method"] == "model"
     mem.delete(entry_id)
     lab3, _ = make_lab(tmp_path / "c", FakeModel(), memory=mem)
     assert lab3._events("memory.recalled")[0].payload["ids"] == []

@@ -156,7 +156,12 @@ tarlab status projects/<项目> --json
 - **运行环境预检**：`tarlab doctor` 检查每个阶段需要的宿主工具（git、Codex/Devin CLI 及登录状态、API 模型档案、TeX Live、poppler、绘图环境，以及可选的 Graphviz 和 arXiv 用的 TeX Live 2025）。项目运行时也会先检查一遍，缺项立即通知；派发某个阶段的工单前再查这个阶段需要的工具，缺了就拒绝该工单并说明缺什么、怎么装，其他阶段照常进行。论文工具链（TeX Live、poppler、Graphviz）属于“论文”阶段而不是某个角色：只有交付物在 `paper/` 下、是 `.tex`/`.pdf`/`.bib`，或者是终审的工单才需要它，所以没有 TeX 时选题审稿、Markdown 报告照常进行。每次项目启动时，平台把这台机器跑不了的阶段告诉主 Agent（例如“不能写 LaTeX 论文，改写 Markdown 报告”），它就不会派这些工单；工具装好后重新启动项目即恢复。没有 GPU 时，机器说明里写着“GPU: none detected”，主 Agent 只设计 CPU 实验。
 - **自主度和审批闸门**：立项书里的 `autonomy` 有三档：`autonomous`（全自主，只有预算、大改动等原有规定要问你，可以由系统选题）、`checkpoints`（默认，加上选题审批）、`human`（人类决策：选方向、核心实验设计、结论和主张、最终措辞和投不投都由你定，系统不自己选题；超时不会替你采用默认答案，而是暂停等你）。每档自带的审批点不能删，可以再加。审批点由程序强制：主 Agent 给每张工单标阶段（`stage`），平台按阶段把关，`topic` 未批准时设计、实验、分析、论文工单一律拒绝，`experiment_plan` 管实验、分析和论文，`claims`（结论和主张）管论文；选题的设计核查不算实验，但它的每个交付物路径都要含 `design_check`（如 `results/design_check/`、`reports/design_check.md`）。阶段还按角色设下限（designer 不早于选题，analyst 为分析，engineer 为实验），主 Agent 标的阶段只能往后推。立项书改动按方向分级：只收紧约束的直接生效；调低档位、删审批点、追加预算或时间、改目标和会场这类改动，由平台问你，你亲自同意才生效，超时不算同意。查新项目只能调研，实验和论文阶段关闭。每个审批都附决策材料：证据、风险、主 Agent 的推荐和它最强的反对意见，缺推荐或反对意见的审批会被扣下重写。
 - **AI 审查你自己的决定**：审批时你选了“我自己给出”并写下自己的方案（`tarlab reply` 时在回答前写“我自己给出：”或加 `--own`；只是点名某个选项、附上理由的回答不算），或者用 `tarlab submit <项目> experiment_plan plan.md` 交了自己的文档，平台自动派一张审稿工单（高难档）：选题查撞题和可行性，实验方案查数据泄漏、基线公平、种子数、统计功效、消融和评估协议是否先定，结论和论文查是否超出数据。审完问你是否采纳；不采纳也可以，但必须写明理由，理由记进账本（`user.override`），并写进 AI 使用声明。“人类决策”档里这个问题超时不会默认采纳，项目会暂停等你。审完之前，它把关的阶段不会开始。审稿人和写作者的模型属于同一家族时，平台启动时提醒你，审稿工单里也会要求审稿人注明。
-- **科研记忆**：放在 `$TARLAB_MEMORY_DIR`（默认 `$XDG_DATA_HOME/tar-lab/memory`），每条一个 JSON 文件，独立于项目目录。立项时平台按你的想法检索记忆，相关的旧课题、失败经验和可复用的东西先告诉你，也交给主 Agent 起草问题和立项书；派工单时附上和工单目标相关的几条。项目结束时主 Agent 起草记忆条目（失败和中止的项目用 `tarlab memory draft` 补写），你用 `tarlab memory drafts/accept/reject` 逐条确认后才入库；每条都写明来自哪个项目、哪些工单的账本事件、哪些文件（带哈希）。记忆只是线索：论文里的数字和引用必须来自本项目的结果和真实文献。被后来的结果推翻的条目用 `tarlab memory retire <id> --reason ...` 标为过时，`delete` 真正删除。手工改坏的条目文件会被跳过，不影响其余记忆，平台会告诉你哪些文件要修；多出来的字段会被忽略并保留。从一篇论文出发的项目，复现工单（交付物路径都含 `reproduction`）不等选题审批，选题审批定的是改进方向。
+- **科研记忆**：放在 `$TARLAB_MEMORY_DIR`（默认 `$XDG_DATA_HOME/tar-lab/memory`），每条一个 JSON 文件，独立于项目目录；目录落在某个 Git 仓库里时平台会警告，因为条目可能被提交公开。
+  - **研究者画像**（`profile.md`，`tarlab memory profile [--set 文件]`）：你的方向、方法、算力和数据、目标会场、放弃过的方向和原因。立项时和每次决策都整份交给主 Agent，调研、设计、写作和审稿工单也会附上；每个用到的版本连同哈希记进账本（`memory.profile`）。
+  - **导入你自己的材料**：`tarlab memory import <文件或目录>... --note "这是什么"`，可以是笔记、报告、论文 PDF（需要 `pdftotext`）和代码仓库。代码仓库只读说明性的部分：README 和文档、配置、小的结果文件、文件树和 Git 历史，不读源码；可能含凭据的文件（`.env`、`*secret*`、`*token*`、私钥等）不读，像密钥的值先打码再交给模型。主 Agent 起草条目和画像补充，`tarlab memory drafts` 查看，`tarlab memory accept <草稿号> [--title/--text]` 或 `reject` 逐条确认；入库的条目注明来自你的材料，出处是文件路径和哈希，以及模型读到的原文快照（`imports/<导入号>/snapshot.txt`）。
+  - **挑选**：立项时平台把记忆（条目不多时是全部，多时先按关键词取一批）交给模型，选出真正会改变计划的几条并说明原因，所以中文条目也能被英文想法找到；模型不可用时退回关键词检索。一次决策派出的几张工单合在一次调用里挑（`memory.picked`）。`tarlab memory recall "<想法>"` 可以直接看模型会挑哪些。
+  - **是否用上**：主 Agent 每次决策写明哪几条记忆影响了决定、怎么影响的（`memory.used`），选题报告要有“与你以往工作的关系”一节，审稿人对照附带的失败和负面结果检查方案；AI 使用声明列出提供给 Agent 的条目和主 Agent 说明的用法。
+  - 立项时相关的旧课题、失败经验和可复用的东西先告诉你，也交给主 Agent 起草问题和立项书；派工单时附上和工单相关的几条。项目结束时主 Agent 起草记忆条目（失败和中止的项目用 `tarlab memory draft` 补写），你用 `tarlab memory drafts/accept/reject` 逐条确认后才入库；每条都写明来自哪个项目、哪些工单的账本事件、哪些文件（带哈希）。记忆只是线索：论文里的数字和引用必须来自本项目的结果和真实文献。被后来的结果推翻的条目用 `tarlab memory retire <id> --reason ...` 标为过时，`delete` 真正删除。手工改坏的条目文件会被跳过，不影响其余记忆，平台会告诉你哪些文件要修；多出来的字段会被忽略并保留。从一篇论文出发的项目，复现工单（交付物路径都含 `reproduction`）不等选题审批，选题审批定的是改进方向。
 - **AI 使用声明和决策简报**：`tarlab disclose <项目> [--format generic|paper|thesis]` 只从账本生成声明：每个模型做了哪些环节、多少工单和 token、哪些决定是你做的（含超时默认）、哪些 AI 审查你没采纳及理由、封存核对和审稿；同时写出 `ai_disclosure.json` 和证据文件 `ai_disclosure_evidence.jsonl`（相关账本事件）。指纹列的是证据文件和论文文件的 SHA-256，并注明证据取自账本第几条事件为止，可以从账本重新生成证据文件核对；账本本身一直在追加，所以不给它算指纹。引用核验不记入账本，声明里会说明要附上 `tarlab refs check` 的输出。立项书的 `digest_hours`（默认 24，0 关闭）控制决策简报：到时间就汇总进展、花费、异常和等你决定的事发给你，没有新内容也没有待决事项就不发。
 - **不只从一个想法开始**：`tarlab new <目录> "<说明>" --from paper|review|novelty|shelved --input <文件、目录、URL 或 arXiv 号>`。`paper` 先复现再改进（`reports/reproduction.md`），`review` 按审稿意见补实验、改论文（`reports/review_response.md`），`novelty` 只做查新（`reports/novelty_report.md`，是给查新员的草稿），`shelved` 把旧项目目录整理成 `inputs/shelved_project.md`（立项书、工单和结果、结束原因、它的记忆条目），先写复盘和继续或放弃的建议。输入文件复制到 `workspace/inputs/`。
 - **可信功能评测集**：`tarlab eval trust [--only seal|refs|novelty|rigor] [--out 结果.json]`。`seal` 离线改动封存和未封存文件，`refs` 用真实文献混入虚构、张冠李戴和信息错误的条目，`novelty` 把已发表论文的想法当新想法检索、看能否找到原文，`rigor` 用平台给审稿人的同一段要求审查植入缺陷的实验方案（用主 Agent 的模型，几美分）。文献服务限流时相应条目记为“无结论”，不算漏检。数据在 `tar_lab/evals/data/`。
@@ -179,8 +184,11 @@ uv run tarlab venue show IJCAI 2027        # 某个会议或期刊的等级、�
 uv run tarlab review calibrate paper --venue ICLR --score 6   # 按会议真实审稿分数校准
 uv run tarlab compute status               # 云 GPU 的提供方和花费规则（compute.toml）
 uv run tarlab submit <项目> experiment_plan plan.md   # 交自己的方案，AI 审查后才开始实验
-uv run tarlab memory search "门钥匙 世界模型"           # 检索科研记忆；list/show/retire/delete/export
-uv run tarlab memory drafts <项目>                     # 项目的记忆草稿；accept/reject/draft
+uv run tarlab memory search "门钥匙 世界模型"           # 关键词检索科研记忆；list/show/retire/delete/export
+uv run tarlab memory recall "小型世界模型的规划预算"     # 模型挑选的条目及原因（与立项时相同）
+uv run tarlab memory profile --set profile.md          # 研究者画像；不带参数是查看
+uv run tarlab memory import ~/code/old-project notes.md --note "去年的门钥匙实验"
+uv run tarlab memory drafts [<项目>]                   # 记忆草稿（不带项目是导入的）；accept/reject/draft
 uv run tarlab disclose <项目> --format thesis          # 从账本导出 AI 使用声明和证据
 uv run tarlab eval trust --out trust.json              # 可信功能评测集
 ```

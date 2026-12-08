@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from tar_lab.agents.main_agent import (
 )
 from tar_lab.core.ledger import Ledger
 from tar_lab.core.workorder import Usage, WorkResult
+from tar_lab.memory import recall
 from tar_lab.orchestration.kernel import Kernel, Project
 from tar_lab.orchestration.lab import Lab
 from tar_lab.orchestration.notify import NotificationError
@@ -40,7 +42,7 @@ def decision(orders: list[dict[str, Any]] | None = None, ask: list[dict[str, Any
     return {"rationale": "r", "message_to_user": message, "orders": orders or [],
             "cancel_orders": cancel or [], "ask_user": ask or [],
             "charter_changes": changes or [], "finish": finish,
-            "final_summary": "all done" if finish else "", "memories": []}
+            "final_summary": "all done" if finish else "", "memories": [], "memory_used": []}
 
 
 def order(role: str = "researcher", minutes: float = 30) -> dict[str, Any]:
@@ -67,6 +69,14 @@ class FakeModel:
                                    "options": ["$30", "$100"], "default": ""}]}, Usage(5, 0, 1)
         if schema is CHARTER_SCHEMA:
             return dict(self.charter or CHARTER), Usage(5, 0, 1)
+        if schema is recall.PICK_SCHEMA:  # every candidate, in the order shown
+            ids = re.findall(r"^- \[(m[0-9a-f]+)\]", prompt, re.MULTILINE)
+            return {"picks": [{"id": i, "why": f"fake reason {i}"} for i in ids]}, Usage(3, 0, 1)
+        if schema is recall.BATCH_SCHEMA:
+            ids = re.findall(r"^- \[(m[0-9a-f]+)\]", prompt, re.MULTILINE)
+            keys = re.findall(r'<work key="([^"]+)">', prompt)
+            return {"queries": [{"key": k, "picks": [{"id": i, "why": "fake"} for i in ids]}
+                                for k in keys]}, Usage(3, 0, 1)
         assert schema is DECISION_SCHEMA or schema is MEMORIES_SCHEMA
         nxt = self.decisions.pop(0)
         if isinstance(nxt, Exception):

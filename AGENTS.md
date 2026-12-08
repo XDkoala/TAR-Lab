@@ -22,3 +22,6 @@
 - TAR-Lab is the owner's independent personal project. Do not shape it around the Huawei ICT competition or any
   copy derived from it; competition requirements are handled in that copy's own repository. Requirements here
   (e.g. `docs/requirements.md` §15) are driven by TAR-Lab's own needs only.
+- The research memory (`$TARLAB_MEMORY_DIR`, default `$XDG_DATA_HOME/tar-lab/memory`) holds the owner's private
+  research and lives outside the repository; never copy entries, the profile or imports into the repo. Tests get a
+  temporary memory directory from `tests/conftest.py`; the memory evaluation uses synthetic data only.

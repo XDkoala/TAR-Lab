@@ -81,7 +81,10 @@ GUIDES: dict[str, str] = {
   closest prior work and the exact difference (novelty); method sketch and which papers or
   code each part is adapted from; baselines (with repos and licenses); environment or
   dataset; metrics; ablations; compute estimate; main risks; what result would count as
-  success or failure.
+  success or failure. When the research memory or the user's profile lists related work,
+  add a section "Relation to the user's earlier work": what the candidate reuses (code,
+  configs, baselines, data), which recorded failures or negative results it would repeat or
+  avoid, and how it differs from directions the user gave up (cite the entry ids).
 {_BASELINES}
 - Treatment check, for every comparison the claim rests on: write down what concretely
   differs between the arms when they run (which configuration, which code path, which inputs)
@@ -245,6 +248,9 @@ GUIDES: dict[str, str] = {
   (statistics or selection using held-out data), baseline fairness (equal tuning and
   compute, official code), seeds and statistical power for the claimed effect, ablations for
   every claimed component, and whether the evaluation protocol is fixed before results.
+- In every review, check the work against the research memory attached to the order: a
+  plan that repeats a recorded failure or negative result without saying what is different
+  is a major issue (cite the entry id); so is ignoring a recorded pitfall that applies.
 - Interim review (experiment designs, intermediate results, drafts): list only issues that
   block the next step, at most five, each with the concrete change that resolves it; do not
   add arms, metrics or experiments unless the design is invalid without them. Say plainly

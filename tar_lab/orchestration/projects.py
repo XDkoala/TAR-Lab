@@ -25,7 +25,8 @@ import shutil
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -33,6 +34,7 @@ from tar_lab.agents.main_agent import JsonModel, MainAgent
 from tar_lab.core.charter import ENTRIES, Charter, Entry
 from tar_lab.core.ledger import Event, Ledger, OrderState
 from tar_lab.core.machine import describe
+from tar_lab.core.pricing import estimate_usd
 from tar_lab.core.workorder import McpServer, WorkOrder
 from tar_lab.memory.store import Memory
 
@@ -339,6 +341,40 @@ def reject_memory(root: Path, draft_id: str) -> dict[str, Any]:
     with _lab(root) as lab:
         lab.reject_memory(draft_id)
         return {"draft_id": draft_id, "state": "rejected"}
+
+
+def import_memory(paths: Sequence[Path], note: str = "", language: str = "Chinese",
+                  memory: Memory | None = None) -> dict[str, Any]:
+    """Have the main agent draft memory entries from the user's own material (files,
+    documents, code repositories); the drafts wait for the user (``accept_import``). Blocks
+    for the model."""
+    from tar_lab.memory import ingest
+    from tar_lab.memory.recall import JsonModel as RecallModel
+
+    memory = memory or Memory()
+    executors = registry.build()
+    main = registry.main_executor(executors)
+    log_dir = memory.root / "imports" / "logs" / datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+    import_id, usage = ingest.draft(cast(RecallModel, executors[main]), memory, paths,
+                                    note=note, language=language, log_dir=log_dir)
+    model = str(getattr(executors[main], "model", main))
+    return {"import": import_id, "model": model, "usage": asdict(usage),
+            "usd": estimate_usd(model, usage),
+            "drafts": [d for d in memory.import_drafts() if d["import"] == import_id]}
+
+
+def import_drafts(memory: Memory | None = None) -> list[dict[str, Any]]:
+    return (memory or Memory()).import_drafts()
+
+
+def accept_import(draft_id: str, memory: Memory | None = None, **edits: Any) -> dict[str, Any]:
+    return {"draft_id": draft_id,
+            "entry_id": (memory or Memory()).accept_import(draft_id, **edits)}
+
+
+def reject_import(draft_id: str, memory: Memory | None = None) -> dict[str, Any]:
+    (memory or Memory()).reject_import(draft_id)
+    return {"draft_id": draft_id, "state": "rejected"}
 
 
 def describe_executor(lab: Lab, name: str) -> dict[str, str]:
