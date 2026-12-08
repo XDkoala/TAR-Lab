@@ -193,6 +193,60 @@ def test_collect_puts_documents_and_summaries_before_repeated_run_output(
     assert "(20 files, e.g. task0.json" in m.text and "sample of 20 files" in m.text
 
 
+@pytest.mark.parametrize(("text", "secret"), [
+    ("OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwx", "sk-proj-abc"),
+    ("hf_token = hf_abcdefghijklmnopqrstu", "hf_abcdef"),
+    ("MAAS_API_KEY: xyzxyzxyzxyz12", "xyzxyz"),
+    ('{"api_key": "abcdef123456789"}', "abcdef123"),
+    ("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghij", "eyJhbGci"),
+    ('wandb.login(key="0123456789abcdef0123456789abcdef01234567")', "0123456789abcdef"),
+    ('password="p@ss w0rd!"', "w0rd"),
+    ("postgres://user:hunter2secret@host/db", "hunter2"),
+    ('authToken: "abc123def456"', "abc123"),
+    ("export WANDB_API_KEY=abcdef0123456789abcdef0123456789", "abcdef0123"),
+    ("api_secret = 9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc", "9f8e7d6c"),
+])
+def test_mask_hides_common_ways_of_writing_secrets(text: str, secret: str) -> None:
+    assert secret not in ingest.mask(text) and "[masked]" in ingest.mask(text)
+
+
+@pytest.mark.parametrize("text", [
+    "SHA-256 26b4efff0123456789abcdef0123456789abcdef0123456789abcdef01234567 ckpt.pt",
+    "commit 7faa711c0ffee0123456789abcdef0123456789", "tokenizer_model_id: Wan-AI/Wan2.1",
+    "author: Zhang San", '"key": "libero_spatial"', "tokenizers==0.21.4",
+])
+def test_mask_keeps_checksums_and_ordinary_words(text: str) -> None:
+    assert ingest.mask(text) == text
+
+
+def test_notebooks_are_read_without_their_outputs(tmp_path: Path) -> None:
+    nb = tmp_path / "run.ipynb"
+    nb.write_text(json.dumps({"cells": [
+        {"cell_type": "code", "source": ["import os\n", "print(os.environ)"],
+         "outputs": [{"text": "OPENAI_API_KEY=sk-livelivelivelivelive"}]},
+        {"cell_type": "markdown", "source": "Horizon 50 did not help"}]}))
+    text = ingest.collect([nb]).text
+    assert "print(os.environ)" in text and "Horizon 50" in text and "sk-live" not in text
+
+
+def test_dry_run_shows_what_would_be_sent_without_a_model(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    from tar_lab.cli import main
+    from tar_lab.orchestration import projects
+
+    def no_model(*_: Any, **__: Any) -> None:
+        raise AssertionError("a dry run must not call the model")
+
+    monkeypatch.setattr(projects, "import_memory", no_model)
+    repo = _repo(tmp_path)
+    assert main(["memory", "import", str(repo), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "README.md" in out and "Horizon 50" in out and "[masked]" in out
+    assert "sk-abcdefghijklmnopqrstuv" not in out
+    assert Memory().imports() == []
+
+
 def test_import_drafts_wait_for_the_user_and_entries_trace_to_files(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     mem = Memory(tmp_path / "mem")
@@ -206,7 +260,7 @@ def test_import_drafts_wait_for_the_user_and_entries_trace_to_files(tmp_path: Pa
                  "text": "DoorKey return 0.61 at 50 vs 0.60 at 15.", "evidence": ["README.md"],
                  "tags": ["world model", "世界模型"]},
                 {"kind": "config", "title": "train config", "text": "lr 3e-4",
-                 "evidence": ["configs/train.yaml"], "tags": []},
+                 "evidence": ["configs/train.yaml", "a"], "tags": []},
                 {"kind": "nonsense", "title": "x", "text": "y", "evidence": [], "tags": []}],
                 "profile_notes": "- 方向：世界模型"}, Usage(100, 0, 50)
 
@@ -222,12 +276,16 @@ def test_import_drafts_wait_for_the_user_and_entries_trace_to_files(tmp_path: Pa
     assert stored.origin == "user" and stored.title == "Horizon 50 gave no gain"
     files = [s for s in stored.sources if "file" in s]
     assert [Path(s["file"]).name for s in files] == ["README.md"]
+    record = mem.imports()[0]
+    assert record["usage"]["input_tokens"] == 100 and "model" in record
     assert any(s.get("snapshot") == f"imports/{import_id}/snapshot.txt" for s in stored.sources)
     assert "user material: old DoorKey project" in stored.line()
     assert mem.accept_import(f"{import_id}-profile") == "profile"
     assert "方向：世界模型" in mem.profile() and "old DoorKey project" in mem.profile()
-    mem.reject_import(drafts[1]["draft_id"])
-    assert [d["state"] for d in mem.import_drafts()] == ["accepted", "rejected", "accepted"]
+    config_id = mem.accept_import(drafts[1]["draft_id"])  # "a" names no file: not all files
+    assert [Path(s["file"]).name for s in mem.get(config_id).sources if "file" in s] == [
+        "train.yaml"]
+    assert [d["state"] for d in mem.import_drafts()] == ["accepted", "accepted", "accepted"]
     with pytest.raises(KeyError):
         mem.accept_import(drafts[1]["draft_id"])
     with pytest.raises(ValueError):

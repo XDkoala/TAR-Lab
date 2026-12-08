@@ -479,6 +479,9 @@ def build_parser() -> argparse.ArgumentParser:
     mem_import.add_argument("paths", type=Path, nargs="+")
     mem_import.add_argument("--note", default="", help="what this material is (its title)")
     mem_import.add_argument("--lang", default="Chinese", help="language of the entries")
+    mem_import.add_argument("--dry-run", action="store_true",
+                            help="print what would be sent to the model (files read, files left "
+                                 "out, the masked text) and stop; no model call")
     mem_profile = mem.add_parser("profile", help="show your research profile, or replace it")
     mem_profile.add_argument("--set", type=Path, metavar="FILE",
                              help="replace it with FILE's text ('-' reads stdin)")
@@ -996,6 +999,16 @@ def _memory_command(args: argparse.Namespace) -> int:
             if got.error:
                 print(f"warning: the model failed, keyword matches shown ({got.error})",
                       file=sys.stderr)
+        elif args.command == "import" and args.dry_run:
+            from .memory import ingest
+
+            material = ingest.collect(args.paths)
+            print(f"Would send {material.size} characters from {len(material.files)} files to "
+                  "the main agent's model:")
+            print("\n".join(f"  {f['label']} ({f['bytes']} bytes)" for f in material.files))
+            if material.notes:
+                print("Left out or cut:\n" + "\n".join(f"  {n}" for n in material.notes))
+            print("\n--- the text as sent (secrets masked) ---\n" + material.text)
         elif args.command == "import":
             out = projects.import_memory(args.paths, args.note, args.lang, memory)
             cost = f"${out['usd']:.2f}" if out["usd"] is not None else "unpriced"

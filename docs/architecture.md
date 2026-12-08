@@ -110,7 +110,7 @@
 
 - 科研记忆（`memory/store.py`，需求 §10）：跨项目的条目，每条一个 JSON 文件，种类有文献、决策、失败、负面结果、基线、配置、审稿、经验。立项时检索并记进账本（`memory.recalled`），派单时附相关条目（`memory.attached`）；结题时主 Agent 起草（`memory.drafted`），用户确认后入库（`memory.accepted`），来源写成工单的账本序号和文件哈希。关键词检索用词重叠（中文按字对），不需要模型和额外依赖；它是模型挑选的候选来源和退路。读不了的条目文件跳过并记 `memory.problems` 通知用户，未知字段忽略且改写时保留。
 - 研究者画像（`profile.md`）：用户写的研究方向、方法、资源、放弃过的方向。立项、每次决策和调研/设计/写作/审稿工单整份附上，不靠检索；每个用到的版本记 `memory.profile`（原文和哈希）。
-- 导入（`memory/ingest.py`，`tarlab memory import`）：用户的文件、文档和代码仓库。仓库只读 README 与文档、配置、小结果文件、文件树和 Git 历史；可能含凭据的文件不读，像密钥的值打码。主 Agent 起草条目和画像补充，存在 `imports/<导入号>/`（`import.json`：文件哈希、草稿和状态；`snapshot.txt`：模型读到的原文），用户逐条确认后入库，条目 `origin` 为 `user`，出处是文件哈希和快照。
+- 导入（`memory/ingest.py`，`tarlab memory import`）：用户的文件、文档和代码仓库。仓库只读 README 与文档、配置、小结果文件、文件树和 Git 历史；可能含凭据的文件不读，像密钥的值打码（规则见 `ingest._SECRETS`；长随机串只在含密钥字样的行上打码，校验和与提交号保留），Notebook 去掉输出；`--dry-run` 只打印将发送的内容。主 Agent 起草条目和画像补充，存在 `imports/<导入号>/`（`import.json`：文件哈希、草稿和状态；`snapshot.txt`：模型读到的原文），用户逐条确认后入库，条目 `origin` 为 `user`，出处是文件哈希和快照。
 - 挑选（`memory/recall.py`）：候选是全部条目（不超过 80 条时）或关键词前 30 条，由调度助理（没有时是主 Agent）的模型挑出会改变计划的几条并说明原因；立项一次（`memory.recalled`），一次决策的新工单合并一次（`memory.picked`，派单时附上并记 `memory.attached`）。模型失败或不可用时退回关键词结果，记下错误。挑选花费计入主 Agent 花费。
 - 使用留痕：决策的 `memory_used` 写明哪几条记忆影响了决定、怎么影响（`memory.used`，并标出这条是否确实提供给过 Agent）；AI 使用声明列出提供给 Agent 的条目、画像版本和这些用法。设计者在选题报告里写“与用户以往工作的关系”，审稿人把重复已记录的失败当作主要问题。
 - 记忆目录落在 Git 仓库里时，`Memory.warnings` 提醒用户，避免私人记忆被提交公开；测试一律用临时记忆目录（`tests/conftest.py`）。

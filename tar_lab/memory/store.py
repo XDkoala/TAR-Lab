@@ -256,7 +256,8 @@ class Memory:
 
     def record_import(self, material: str, files: Sequence[dict[str, Any]], notes: Sequence[str],
                       drafts: Sequence[dict[str, Any]], profile_notes: str, *,
-                      title: str, paths: Sequence[str]) -> str:
+                      title: str, paths: Sequence[str],
+                      meta: Mapping[str, Any] | None = None) -> str:
         """Keep what an import read (a snapshot, the files' hashes) with its drafts, which
         wait for the user; returns the import id."""
         import_id = f"i{datetime.now(UTC):%Y%m%d%H%M%S}{secrets.token_hex(2)}"
@@ -272,7 +273,8 @@ class Memory:
         record = {"id": import_id, "title": title, "paths": list(paths),
                   "created": datetime.now(UTC).isoformat(timespec="seconds"),
                   "snapshot_sha256": hashlib.sha256(material.encode()).hexdigest(),
-                  "files": list(files), "notes": list(notes), "drafts": items}
+                  "files": list(files), "notes": list(notes), "drafts": items,
+                  **dict(meta or {})}
         self._write_import(record)
         return import_id
 
@@ -314,9 +316,9 @@ class Memory:
             self.set_profile("\n\n".join(filter(None, (self.profile(), dated, draft["text"]))))
             entry_id = "profile"
         else:
-            named = [f for f in record["files"]
-                     if any(ev and (ev == f["path"] or ev in f["path"])
-                            for ev in draft.get("evidence", []))]
+            named = [f for f in record["files"] if any(
+                ev and (ev in (f["path"], f.get("label")) or f["path"].endswith("/" + ev))
+                for ev in (str(e).strip() for e in draft.get("evidence", [])))]
             snapshot = {"snapshot": f"{IMPORTS}/{record['id']}/snapshot.txt",
                         "sha256": record["snapshot_sha256"]}
             sources = [*({"file": f["path"], "sha256": f["sha256"]}

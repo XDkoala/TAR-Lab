@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import json
 import re
 import shutil
 import subprocess
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -42,12 +43,32 @@ SKIP_DIRS = frozenset({".git", ".venv", "venv", "env", "node_modules", "__pycach
 SECRET_FILES = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*",
                 "id_ed25519*", "*credential*", "*secret*", "*token*", ".netrc", ".npmrc",
                 ".pypirc", "*.kdbx")
-_SECRET_VALUE = re.compile(
-    r"(?i)((?:api[_-]?key|secret|token|password|passwd|access[_-]?key)\s*[:=]\s*)"
-    r"(['\"]?)[^\s'\"]{6,}\2"
-    r"|\b(?:sk|pk|rk|ghp|gho|ghs|xox[abp])[-_][A-Za-z0-9_\-]{16,}"
-    r"|\bAKIA[0-9A-Z]{16}\b"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")
+_WORDS = (r"api[_-]?key|apikey|secret|token|passw(?:or)?d|passwd|pwd|access[_-]?key|"
+          r"private[_-]?key|auth|authorization|credentials?")
+# A secret word as a whole part of a name: `hf_token`, `API_KEY`, `authToken`, not
+# `tokenizer` or `author`.
+_SECRET_WORD = (r"(?:(?<![A-Za-z])(?i:" + _WORDS + r")(?![a-z])"
+                r"|(?<=[a-z0-9])(?:Token|Secret|Passw(?:or)?d|ApiKey|AccessKey|PrivateKey|Auth|"
+                r"Credentials?)(?![a-z]))")
+# Masked wherever they appear: `name = value` with the name quoted or not and the value quoted
+# (spaces allowed) or bare; `key=` keyword arguments; bearer and basic credentials; passwords
+# in URLs; well-known token prefixes; JWTs; private keys.
+_SECRETS = [
+    (re.compile(r"((?<![\w-])[\"']?[\w.-]*?" + _SECRET_WORD + r"[\w.-]*[\"']?\s*[:=]\s*)"
+                r"(?:\"[^\"\n]{4,}\"|'[^'\n]{4,}'|(?!\[masked\])[^\s,;'\"})\]]{6,})"), r"\1[masked]"),
+    (re.compile(r"(?i)(\bkey\s*=\s*)(?:\"[^\"\n]{6,}\"|'[^'\n]{6,}'|[^\s,;)'\"]{6,})"), r"\1[masked]"),
+    (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 [masked]"),
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@/]+@"), r"\1[masked]@"),
+    (re.compile(r"\b(?:sk|pk|rk|ghp|gho|ghs|ghu|glpat|hf|xox[abprs])[-_][A-Za-z0-9_\-]{16,}"
+                r"|\bAIza[0-9A-Za-z_\-]{30,}|\bAKIA[0-9A-Z]{16}\b"
+                r"|\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}"), "[masked]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+     "[masked]"),
+]
+# On a line that names a secret, long random strings are masked too; elsewhere a long hex
+# string is a checksum or commit id and is kept (they are evidence).
+_SECRET_LINE = re.compile(_SECRET_WORD + r"|(?<![A-Za-z])(?i:key)(?![a-z])")
+_LONG_RANDOM = re.compile(r"(?<![\w/+=-])[A-Za-z0-9+/_=-]{32,}(?![\w/+=-])")
 DOC_LIMIT = 40_000  # characters of one document (a paper, a report)
 DATA_LIMIT = 8_000  # characters of one data or config file
 TOTAL = 120_000
@@ -76,7 +97,7 @@ class Material:
         return "\n\n".join(self.parts)
 
     def add(self, label: str, text: str, path: Path | None = None,
-            limit: int = DATA_LIMIT) -> None:
+            limit: int = DATA_LIMIT, name: str = "") -> None:
         text = mask(text)
         if len(text) > limit:
             self.notes.append(f"{label}: cut to {limit} characters of {len(text)}")
@@ -88,15 +109,31 @@ class Material:
         self.size += len(text)
         self.parts.append(f"=== {label} ===\n{text}")
         if path is not None:
-            self.files.append({"path": str(path), "sha256": _sha256(path),
-                               "bytes": path.stat().st_size})
+            self.files.append({"path": str(path), "label": name or label,
+                               "sha256": _sha256(path), "bytes": path.stat().st_size})
 
 
 def mask(text: str) -> str:
     """``text`` with secret-looking values replaced by ``[masked]``."""
-    def sub(m: re.Match[str]) -> str:
-        return f"{m.group(1)}[masked]" if m.group(1) else "[masked]"
-    return _SECRET_VALUE.sub(sub, text)
+    for pattern, replacement in _SECRETS:
+        text = pattern.sub(replacement, text)
+    return "\n".join(_LONG_RANDOM.sub("[masked]", line) if _SECRET_LINE.search(line) else line
+                     for line in text.split("\n"))
+
+
+def _notebook(text: str) -> str | None:
+    """A Jupyter notebook as its cells' source, without outputs (which often print
+    environment variables and tokens)."""
+    try:
+        cells = json.loads(text).get("cells", [])
+    except (json.JSONDecodeError, AttributeError):
+        return None
+    out = []
+    for cell in cells:
+        source = cell.get("source", "")
+        out.append(f"# [{cell.get('cell_type', 'cell')}]\n"
+                   + ("".join(source) if isinstance(source, list) else str(source)))
+    return "\n\n".join(out)
 
 
 def _sha256(path: Path) -> str:
@@ -127,9 +164,10 @@ def _read(path: Path) -> str | None:
         return None
     for encoding in ("utf-8-sig", "gb18030"):  # GB18030: files written on Chinese Windows
         try:
-            return data.decode(encoding)
+            text = data.decode(encoding)
         except UnicodeDecodeError:
             continue
+        return _notebook(text) if path.suffix.lower() == ".ipynb" else text
     return None
 
 
@@ -146,7 +184,8 @@ def collect(paths: Sequence[Path]) -> Material:
     return out
 
 
-def _file(path: Path, label: str, out: Material, limit: int = DATA_LIMIT) -> None:
+def _file(path: Path, label: str, out: Material, limit: int = DATA_LIMIT,
+          name: str = "") -> None:
     if _secret(path):
         out.notes.append(f"{label}: skipped (may hold credentials)")
         return
@@ -156,7 +195,7 @@ def _file(path: Path, label: str, out: Material, limit: int = DATA_LIMIT) -> Non
                else "not a text format this importer reads")
         out.notes.append(f"{label}: skipped ({why})")
     elif text.strip():
-        out.add(label, text, path, limit)
+        out.add(label, text, path, limit, name)
 
 
 def _walk(root: Path) -> list[Path]:
@@ -260,7 +299,7 @@ def _directory(root: Path, out: Material) -> None:
         if sample is not None and kind not in samples:  # one sample per kind of output
             samples[kind] = sample
             _file(sample, f"{rel(sample)} (sample of {counts[d]} files in {rel(d)}/)", out,
-                  DATA_LIMIT // 2)
+                  DATA_LIMIT // 2, rel(sample))
     if big:
         out.add(f"{root} (data files too large to read)", "\n".join(big[:100]))
 
@@ -340,5 +379,6 @@ def draft(model: JsonModel, memory: Memory, paths: Sequence[Path], *, note: str 
     import_id = memory.record_import(
         material.text, material.files, material.notes, drafts,
         str(data.get("profile_notes", "")), title=title[:200],
-        paths=[str(p.expanduser().resolve()) for p in paths])
+        paths=[str(p.expanduser().resolve()) for p in paths],
+        meta={"model": str(getattr(model, "model", "")), "usage": asdict(usage)})
     return import_id, usage
