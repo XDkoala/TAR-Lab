@@ -172,6 +172,27 @@ def test_collect_reads_what_describes_the_work_and_never_credentials(tmp_path: P
     assert any("missing.pdf: not found" in n for n in m.notes)
 
 
+def test_collect_puts_documents_and_summaries_before_repeated_run_output(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "作业"
+    (root / "汇总结果").mkdir(parents=True)
+    (root / "02_论文.md").write_text("论文正文" * 5000)  # 20k characters: read whole
+    (root / "汇总结果" / "e_summary.json").write_bytes(
+        '{"verdict": "方向一致,未达显著"}'.encode("gb18030"))
+    for run in range(6):
+        d = root / "原始结果" / f"batch{run}"
+        (d / "tasks").mkdir(parents=True)
+        (d / "summary.json").write_text(json.dumps({"run": run, "pad": "x" * 7000}))
+        for t in range(20):
+            (d / "tasks" / f"task{t}.json").write_text("{}")
+    monkeypatch.setattr(ingest, "TOTAL", 40_000)
+    m = ingest.collect([root])
+    assert "论文正文" * 5000 in m.text and "方向一致,未达显著" in m.text
+    assert m.text.count('"run": ') == 1  # one copy of the repeated summary
+    assert "summary.json: 6 copies" in m.text
+    assert "(20 files, e.g. task0.json" in m.text and "sample of 20 files" in m.text
+
+
 def test_import_drafts_wait_for_the_user_and_entries_trace_to_files(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     mem = Memory(tmp_path / "mem")

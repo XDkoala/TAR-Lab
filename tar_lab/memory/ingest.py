@@ -28,10 +28,13 @@ from .store import KINDS, Memory
 TEXT_SUFFIXES = frozenset({".md", ".markdown", ".txt", ".rst", ".tex", ".org", ".bib",
                            ".py", ".sh", ".yaml", ".yml", ".toml", ".json", ".jsonl", ".cfg",
                            ".ini", ".csv", ".tsv", ".log", ".ipynb"})
+DOC_SUFFIXES = frozenset({".md", ".markdown", ".rst", ".txt", ".tex", ".org", ".pdf"})
+DATA_SUFFIXES = frozenset({".json", ".csv", ".tsv", ".yaml", ".yml", ".toml"})
 CONFIG_PATTERNS = ("*.yaml", "*.yml", "*.toml", "*.cfg", "*.ini", "requirements*.txt",
-                   "environment*.yml", "Makefile", "*.json")
-RESULT_DIRS = frozenset({"results", "outputs", "output", "logs", "runs", "eval", "reports",
-                         "experiments"})
+                   "environment*.yml", "Makefile", "pyproject.toml")
+# A file whose name says it summarises results, in English or Chinese.
+SUMMARY_WORDS = ("summary", "summar", "table", "metric", "result", "final", "report", "overview",
+                 "汇总", "总结", "结果", "表", "指标", "统计")
 SKIP_DIRS = frozenset({".git", ".venv", "venv", "env", "node_modules", "__pycache__",
                        ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "build", "dist",
                        "wandb", "checkpoints", ".idea", ".vscode", "site-packages"})
@@ -45,9 +48,17 @@ _SECRET_VALUE = re.compile(
     r"|\b(?:sk|pk|rk|ghp|gho|ghs|xox[abp])[-_][A-Za-z0-9_\-]{16,}"
     r"|\bAKIA[0-9A-Z]{16}\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")
-PER_FILE = 15_000
+DOC_LIMIT = 40_000  # characters of one document (a paper, a report)
+DATA_LIMIT = 8_000  # characters of one data or config file
 TOTAL = 120_000
-SMALL_RESULT = 50_000  # bytes; larger result files are listed, not read
+SMALL_DATA = 50_000  # bytes; larger data files are listed, not read
+# A directory holding more than this many files (per-task results, logs) is bulk output: the
+# tree summarises it and one file is shown as a sample. So is a file name found in at least
+# REPEATED directories (the same summary written by every run): the shallowest copy is read.
+BULK = 8
+REPEATED = 3
+SHALLOW = 3  # documents this deep or shallower are read before summaries and configs
+TREE_BULK = 12  # bulk directories listed in the tree
 TREE_LINES = 200
 GIT_LOG = 80
 
@@ -64,11 +75,12 @@ class Material:
     def text(self) -> str:
         return "\n\n".join(self.parts)
 
-    def add(self, label: str, text: str, path: Path | None = None) -> None:
+    def add(self, label: str, text: str, path: Path | None = None,
+            limit: int = DATA_LIMIT) -> None:
         text = mask(text)
-        if len(text) > PER_FILE:
-            self.notes.append(f"{label}: cut to {PER_FILE} characters of {len(text)}")
-            text = text[:PER_FILE] + "\n…"
+        if len(text) > limit:
+            self.notes.append(f"{label}: cut to {limit} characters of {len(text)}")
+            text = text[:limit] + "\n…"
         if self.size + len(text) > TOTAL:
             self.notes.append(f"{label}: left out (the import is limited to {TOTAL} "
                               "characters; import it on its own)")
@@ -110,9 +122,15 @@ def _read(path: Path) -> str | None:
     if path.suffix.lower() not in TEXT_SUFFIXES and path.name not in ("Makefile", "README"):
         return None
     try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        data = path.read_bytes()
+    except OSError:
         return None
+    for encoding in ("utf-8-sig", "gb18030"):  # GB18030: files written on Chinese Windows
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return None
 
 
 def collect(paths: Sequence[Path]) -> Material:
@@ -128,7 +146,7 @@ def collect(paths: Sequence[Path]) -> Material:
     return out
 
 
-def _file(path: Path, label: str, out: Material) -> None:
+def _file(path: Path, label: str, out: Material, limit: int = DATA_LIMIT) -> None:
     if _secret(path):
         out.notes.append(f"{label}: skipped (may hold credentials)")
         return
@@ -138,7 +156,7 @@ def _file(path: Path, label: str, out: Material) -> None:
                else "not a text format this importer reads")
         out.notes.append(f"{label}: skipped ({why})")
     elif text.strip():
-        out.add(label, text, path)
+        out.add(label, text, path, limit)
 
 
 def _walk(root: Path) -> list[Path]:
@@ -152,13 +170,39 @@ def _walk(root: Path) -> list[Path]:
     return found
 
 
+def _tree(root: Path, files: Sequence[Path], bulk: set[Path]) -> str:
+    """The files, with each bulk directory as one line (how many files, a few names)."""
+    lines: list[str] = []
+    shown: set[Path] = set()
+    for p in files:
+        rel = p.relative_to(root)
+        parent = p.parent
+        if parent in bulk:
+            if parent not in shown:
+                shown.add(parent)
+                if len(shown) > TREE_BULK:
+                    continue
+                names = sorted(q.name for q in parent.iterdir() if q.is_file())
+                lines.append(f"{parent.relative_to(root)}/ ({len(names)} files, e.g. "
+                             f"{', '.join(names[:3])})")
+        elif len(rel.parts) <= 5:
+            lines.append(str(rel))
+    if len(shown) > TREE_BULK:
+        lines.append(f"… and {len(shown) - TREE_BULK} more directories of that kind")
+    more = f"\n… and {len(lines) - TREE_LINES} more" if len(lines) > TREE_LINES else ""
+    return "\n".join(lines[:TREE_LINES]) + more
+
+
 def _directory(root: Path, out: Material) -> None:
-    """A repository or folder: the tree and Git history, then docs, configs and small
-    results, in that order of importance."""
+    """A repository or folder: the tree and Git history, then documents, files that
+    summarise results, configs, other small data, and one sample of each kind of bulk output,
+    in that order of importance. Source code is listed in the tree, not read."""
     files = _walk(root)
-    tree = [str(p.relative_to(root)) for p in files if len(p.relative_to(root).parts) <= 3]
-    more = f"\n… and {len(tree) - TREE_LINES} more" if len(tree) > TREE_LINES else ""
-    out.add(f"{root} (file tree)", "\n".join(tree[:TREE_LINES]) + more)
+    counts: dict[Path, int] = {}
+    for p in files:
+        counts[p.parent] = counts.get(p.parent, 0) + 1
+    bulk = {d for d, n in counts.items() if n > BULK}
+    out.add(f"{root} (file tree)", _tree(root, files, bulk), limit=DOC_LIMIT)
     if (root / ".git").exists() and shutil.which("git"):
         log = subprocess.run(["git", "-C", str(root), "log", f"-n{GIT_LOG}", "--date=short",
                               "--format=%h %ad %s"], capture_output=True, text=True,
@@ -166,32 +210,59 @@ def _directory(root: Path, out: Material) -> None:
         if log.returncode == 0 and log.stdout.strip():
             out.add(f"{root} (git log)", log.stdout)
 
-    def rel(p: Path) -> Path:
-        return p.relative_to(root)
+    def rel(p: Path) -> str:
+        return str(p.relative_to(root))
 
-    docs = [p for p in files if p.suffix.lower() in (".md", ".markdown", ".rst", ".txt", ".tex",
-                                                       ".pdf", ".org")
-            and not fnmatch.fnmatch(p.name.lower(), "requirements*.txt")
-            and len(rel(p).parts) <= 4]
-    docs.sort(key=lambda p: (not p.name.lower().startswith("readme"), len(rel(p).parts),
-                             str(rel(p))))
-    configs = [p for p in files if len(rel(p).parts) <= 3 and p not in docs
-               and any(fnmatch.fnmatch(p.name, pat) for pat in CONFIG_PATTERNS)
-               and not RESULT_DIRS & set(rel(p).parts[:-1])
-               and p.stat().st_size <= SMALL_RESULT]
-    results = [p for p in files if RESULT_DIRS & set(rel(p).parts[:-1]) and p not in docs
-               and p.suffix.lower() in (".json", ".csv", ".tsv", ".txt", ".log", ".md", ".yaml",
-                                        ".yml", ".jsonl")]
-    for p in [*docs, *configs]:
-        _file(p, str(rel(p)), out)
-    big = []
-    for p in results:
-        if p.stat().st_size > SMALL_RESULT:
-            big.append(f"{rel(p)} ({p.stat().st_size} bytes)")
-        else:
-            _file(p, str(rel(p)), out)
+    def summary(p: Path) -> bool:
+        name = p.stem.lower() + " " + p.parent.name.lower()
+        return any(w in name for w in SUMMARY_WORDS)
+
+    def depth(p: Path) -> int:
+        return len(p.relative_to(root).parts)
+
+    places: dict[str, list[Path]] = {}
+    for p in files:
+        if p.parent not in bulk:
+            places.setdefault(p.name, []).append(p)
+    repeated = {name: sorted(ps, key=lambda p: (depth(p), rel(p)))
+                for name, ps in places.items() if len({p.parent for p in ps}) >= REPEATED}
+    normal = sorted((p for p in files if p.parent not in bulk
+                     and (p.name not in repeated or repeated[p.name][0] == p)),
+                    key=lambda p: (not p.name.lower().startswith("readme"), depth(p), rel(p)))
+    docs = [p for p in normal if p.suffix.lower() in DOC_SUFFIXES
+            and not fnmatch.fnmatch(p.name.lower(), "requirements*.txt")]
+    data = [p for p in normal if p.suffix.lower() in DATA_SUFFIXES and p not in docs]
+    summaries = [p for p in data if summary(p)]
+    configs = [p for p in normal if p not in docs and p not in summaries
+               and any(fnmatch.fnmatch(p.name, pat) for pat in CONFIG_PATTERNS)]
+    other = [p for p in data if p not in summaries and p not in configs]
+    if repeated:
+        out.add(f"{root} (files repeated across directories; the shallowest copy is read)",
+                "\n".join(f"{name}: {len(ps)} copies, e.g. {rel(ps[0])}"
+                          for name, ps in sorted(repeated.items())))
+    big: list[str] = []
+    shallow = [p for p in docs if depth(p) <= SHALLOW]
+    for group, limit in ((shallow, DOC_LIMIT), (summaries, DATA_LIMIT), (configs, DATA_LIMIT),
+                         ([p for p in docs if p not in shallow], DOC_LIMIT),
+                         (other, DATA_LIMIT)):
+        for p in group:
+            if p.suffix.lower() != ".pdf" and p.suffix.lower() not in DOC_SUFFIXES \
+                    and p.stat().st_size > SMALL_DATA:
+                big.append(f"{rel(p)} ({p.stat().st_size} bytes)")
+            else:
+                _file(p, rel(p), out, limit)
+    samples: dict[tuple[str, ...], Path] = {}
+    for d in sorted(bulk):
+        sample = next((p for p in sorted(d.iterdir()) if p.is_file()
+                       and p.suffix.lower() in TEXT_SUFFIXES and p.stat().st_size <= SMALL_DATA),
+                      None)
+        kind = tuple(sorted({q.suffix.lower() for q in d.iterdir() if q.is_file()}))
+        if sample is not None and kind not in samples:  # one sample per kind of output
+            samples[kind] = sample
+            _file(sample, f"{rel(sample)} (sample of {counts[d]} files in {rel(d)}/)", out,
+                  DATA_LIMIT // 2)
     if big:
-        out.add(f"{root} (result files too large to read)", "\n".join(big[:100]))
+        out.add(f"{root} (data files too large to read)", "\n".join(big[:100]))
 
 
 _ENTRY = {"type": "object", "additionalProperties": False,
@@ -207,7 +278,10 @@ IMPORT_SCHEMA: dict[str, Any] = {
 
 
 def prompt(material: Material, profile: str, note: str, language: str) -> str:
-    skipped = "\n".join(f"- {n}" for n in material.notes) or "- (nothing)"
+    notes = material.notes
+    skipped = "\n".join(f"- {n}" for n in notes[:20]) or "- (nothing)"
+    if len(notes) > 20:
+        skipped += f"\n- … and {len(notes) - 20} more files"
     return f"""\
 You curate a researcher's memory for an autonomous research platform. Later projects of this
 researcher search it when they choose a topic, design experiments and review plans, so an
