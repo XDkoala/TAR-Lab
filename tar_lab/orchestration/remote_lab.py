@@ -72,7 +72,7 @@ def remote_lines(lab: Lab) -> list[str]:
                  else "stopped: asking for it makes the platform ask the user to start it"
                  if h.start == "manual" else "available")
         lines.append(f"- {h.name}: {h.gpu or 'GPU unknown'}, {price}, {h.billing} billing, "
-                     f"stopped after {h.idle_minutes:g} idle min, cap {h.max_hours:g} h; "
+                     f"{_idle_note(h)}, cap {h.max_hours:g} h; "
                      f"{state}")
     if waiting := held(lab):
         lines.append(f"- waiting for the machine: {', '.join(o['order_id'] for o in waiting)}")
@@ -126,10 +126,14 @@ def ask_to_start(lab: Lab, host: Host, charter: Charter, worst: float,
     qid = f"remote-start-{n}"
     orders = ", ".join(o["order_id"] for o in held(lab))
     cost = (pick(lang, f"按 {host.price_note} 计，最多 {host.max_hours:g} 小时，最坏约 "
-                       f"${worst:.2f}；空闲 {host.idle_minutes:g} 分钟后平台会关机。",
+                       f"${worst:.2f}；"
+                       + (f"空闲 {host.idle_minutes:g} 分钟后平台会关机。" if host.idle_minutes
+                          else "空闲不关机，到时长上限或项目结束、暂停时平台会关机。"),
                  f"At {host.price_note}, at most {host.max_hours:g} h: worst case about "
-                 f"${worst:.2f}; the platform stops it after {host.idle_minutes:g} idle "
-                 "minutes.") if host.billing == "hourly" else
+                 f"${worst:.2f}; "
+                 + (f"the platform stops it after {host.idle_minutes:g} idle minutes."
+                    if host.idle_minutes else "it is not stopped for idleness, only at the "
+                    "cap or when the project ends or pauses.")) if host.billing == "hourly" else
             pick(lang, "预付费租用：平台不会关机，也不计入项目花费。",
                  "Prepaid rental: the platform does not stop it or count it as spend."))
     text = pick(lang, f"工单 {orders} 要用远程机器 {host.name}（{host.gpu}）。请在服务商的"
@@ -202,6 +206,11 @@ def start_lease(lab: Lab, host: Host, charter: Charter) -> None:
 
 # ---- upkeep -----------------------------------------------------------------------
 
+def _idle_note(h: Host) -> str:
+    return (f"stopped after {h.idle_minutes:g} idle min" if h.idle_minutes
+            else "not stopped for idleness")
+
+
 def remote_busy(lab: Lab) -> bool:
     return bool(held(lab)) or any(
         not st.terminal and st.order.params.get("remote")
@@ -219,7 +228,7 @@ def remote_upkeep(lab: Lab) -> None:
         return stop_remote(lab, "the host is no longer configured")
     if (now - started).total_seconds() / 3600 >= host.max_hours:
         return stop_remote(lab, f"its {host.max_hours:g} h cap was reached")
-    if remote_busy(lab) or host.billing != "hourly":
+    if remote_busy(lab) or host.billing != "hourly" or not host.idle_minutes:
         return None
     last = max([started, *(e.ts for e in lab._events("remote.call", "order.finished",
                                                       "order.cancelled")

@@ -274,6 +274,48 @@ def test_remote_order_waits_for_the_user_then_runs_and_the_machine_is_stopped_wh
     assert (lab.kernel.project.workspace / "results/run/metrics.json").exists()
 
 
+def test_idle_minutes_zero_keeps_the_machine_until_the_cap(tmp_path: Path) -> None:
+    clock = Clock()
+    model = FakeModel([decision([remote_order()]), decision(), decision(), decision(),
+                       decision()])
+    lab, _sent, _h = _lab(tmp_path, model, [WorkResult("done", "trained")], clock,
+                          idle_minutes=0.0, max_hours=2.0)
+    lab.step()
+    [q] = [q for q in lab.questions().values() if q.payload.get("purpose") == "remote_start"]
+    assert "空闲不关机" in q.payload["text"]
+    lab.reply(q.payload["qid"], STARTED)
+    lab.step()
+    lab.step()
+    clock.offset = timedelta(minutes=90)
+    lab.step()
+    assert not lab._events(LEASE_ENDED)  # idle 90 min, still under the 2 h cap
+    clock.offset = timedelta(hours=2, minutes=1)
+    lab.step()
+    [ended] = lab._events(LEASE_ENDED)
+    assert "cap" in ended.payload["reason"] and (tmp_path / "SHUTDOWN").exists()
+
+
+def test_the_step_that_finishes_the_project_stops_the_machine(tmp_path: Path) -> None:
+    model = FakeModel([decision([remote_order()]), decision(finish=True)])
+    lab, _sent, _h = _lab(tmp_path, model, [WorkResult("done", "trained")], Clock(),
+                          idle_minutes=0.0)
+    lab.step()
+    [q] = [q for q in lab.questions().values() if q.payload.get("purpose") == "remote_start"]
+    lab.reply(q.payload["qid"], STARTED)
+    status = lab.step()
+    while status != "finished":
+        status = lab.step()
+    [ended] = lab._events(LEASE_ENDED)  # ended by step() itself, not only by run()
+    assert "finished" in ended.payload["reason"] and (tmp_path / "SHUTDOWN").exists()
+
+
+def test_negative_idle_minutes_is_a_config_error(tmp_path: Path) -> None:
+    path = tmp_path / "remote.toml"
+    path.write_text(CONFIG.replace("idle_minutes = 15", "idle_minutes = -1"))
+    with pytest.raises(RemoteError, match="idle_minutes"):
+        config.load(path)
+
+
 def test_declining_or_a_budget_too_small_rejects_the_order(tmp_path: Path) -> None:
     clock = Clock()
     model = FakeModel([decision([remote_order()]), decision(), decision()])

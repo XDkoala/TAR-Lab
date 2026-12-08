@@ -576,8 +576,6 @@ class Lab:
                 continue
             if status in ("finished", "suspended", "intake"):
                 self._join_worker()
-                if status != "intake":
-                    remote_lab.stop_remote(self, f"the project is {status}")
                 return status
             if status in ("waiting", "error"):
                 sleep(poll_seconds)
@@ -585,6 +583,14 @@ class Lab:
                 sleep(min(poll_seconds, BUSY_POLL_SECONDS))
 
     def step(self) -> LabStatus:
+        """One pass of the loop. A step that ends or suspends the project also ends the
+        remote lease, so no caller leaves a billed machine running."""
+        status = self._step()
+        if status in ("finished", "suspended"):
+            remote_lab.stop_remote(self, f"the project is {status}")
+        return status
+
+    def _step(self) -> LabStatus:
         status = self.status()
         if status == "intake":
             # A front end drives the intake through the ledger; the loop runs its model steps.
@@ -593,7 +599,6 @@ class Lab:
                 return "working"
             return "intake"
         if status is not None:
-            remote_lab.stop_remote(self, f"the project is {status}")
             return status
         charter = self.charter()
         assert charter is not None

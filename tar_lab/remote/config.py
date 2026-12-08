@@ -17,7 +17,8 @@ it with ``shutdown_command`` once it is idle or its time cap is reached::
     billing = "hourly"        # "hourly": stopped when idle | "prepaid": daily/weekly rental
     start = "manual"
     shutdown_command = "shutdown"
-    idle_minutes = 20         # stop after this long with no remote work (hourly billing)
+    idle_minutes = 20         # stop after this long with no remote work (hourly billing);
+                              # 0: never for idleness, only at max_hours or project end
     max_hours = 8             # hard cap per lease
 """
 
@@ -97,6 +98,8 @@ def _host(name: str, raw: dict[str, Any], rates: dict[str, float]) -> Host:
         raise ValueError(f"no exchange rate for {currency} in [exchange_rates]")
     billing = raw.get("billing", "hourly")
     start = raw.get("start", "manual")
+    if float(raw.get("idle_minutes", 20.0)) < 0 or float(raw.get("max_hours", 8.0)) <= 0:
+        raise ValueError("`idle_minutes` must be >= 0 and `max_hours` > 0")
     if billing not in ("hourly", "prepaid"):
         raise ValueError("`billing` must be hourly or prepaid")
     if start not in ("manual", "always_on"):
