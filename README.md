@@ -229,6 +229,9 @@ Undermind 不可用时，Agent 用 `literature` 工具查 OpenAlex、Semantic Sc
 
 ## 版本
 
+- **0.2.2**：
+  - 修复：FIX-015（导入时 `Authorization: Bearer` 后 8 到 31 位的令牌漏遮，批量目录里的汇总文件和 README 读不到），详见 [缺陷记录](docs/system_defects_and_remediation_log.md)。
+  - 新功能：远程 GPU 机器（需求 §15 C10、C11 第一版）。工程师和最终评估工单可以经 SSH 在远程机器上执行；需要用户在服务商控制台开机的机器（如恒源云），由平台通知开机、记账，空闲或到时长上限时取回结果并关机；封存的最终评估在远程只能通过 `remote_final` 运行一次，前后核对封存文件。还没在真实实例上跑过完整项目。
 - **0.2.1**：科研记忆用于实际科研。
   - 新功能：研究者画像（`tarlab memory profile`，立项、决策和相关工单整份附上）；导入自己的笔记、文档、论文和代码仓库（`tarlab memory import`，可 `--dry-run`，用户逐条确认）；由模型跨语言挑选相关条目并说明原因；主 Agent 写明用了哪几条记忆（`memory_used`），选题报告写与以往工作的关系，审稿对照已记录的失败；记忆效果评测（`tarlab eval trust --only memory`）。
   - 修复：记忆起草和挑选的花费计入主 Agent 花费；导入按文档、汇总表优先读取，支持 GBK；导入时的密钥遮蔽覆盖更多写法，Notebook 不读输出；记忆目录在 Git 仓库里时提醒。
