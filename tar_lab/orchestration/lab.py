@@ -128,6 +128,10 @@ ADOPT = "采纳审查意见"
 ADOPT_EN = "Adopt the review"
 OVERRIDE = "不采纳（请写明理由）"
 OVERRIDE_EN = "Do not adopt (say why)"
+# Offered on approvals of points the user may decide themselves; only this (or ``own=True``)
+# makes a reply the user's own content, which a reviewer then checks.
+OWN = "我自己给出（写在冒号后面）："
+OWN_EN = "My own (write it after the colon):"
 MEMORY_RECALL = 5
 MEMORY_PER_ORDER = 3
 _MATERIAL_LABELS = {"evidence": ("证据", "Evidence"), "risks": ("风险", "Risks"),
@@ -402,7 +406,20 @@ class Lab:
         text = memory_brief(hits)
         self.ledger.append("memory.recalled", None, {"query": idea[:2000],
                                                      "ids": [e.id for e in hits], "text": text})
+        self._memory_problems()
         return text
+
+    def _memory_problems(self) -> None:
+        """Tell the user once about memory files the last search had to skip or read in part."""
+        if self.memory is None or not self.memory.problems:
+            return
+        told = self._events("memory.problems")
+        if told and told[-1].payload["problems"] == self.memory.problems:
+            return
+        self.ledger.append("memory.problems", None, {"root": str(self.memory.root),
+                                                     "problems": list(self.memory.problems)})
+        self._notify("Research memory: files to fix", f"{self.memory.root}\n"
+                     + "\n".join(f"- {p}" for p in self.memory.problems))
 
     def _recalled(self) -> str:
         events = self._intake_events()
@@ -440,14 +457,26 @@ class Lab:
                      "warnings": [f"venue lookup failed: {type(exc).__name__}: {exc}"]}
         self.ledger.append("venue.facts", None, facts)
 
-    def reply(self, qid: str, answer: str, *, auto: bool = False) -> None:
+    def reply(self, qid: str, answer: str, *, auto: bool = False, own: bool = False) -> None:
+        """Answer an open question. A reply is the user's own content (their own topic,
+        plan or claims, which a reviewer then checks) only with ``own`` or when it starts
+        with the "my own" option; anything else is a choice or a comment. Not adopting a
+        review needs a reason."""
         question = self.questions().get(qid)
         if question is None:
             raise KeyError(f"no open question {qid}")
-        self.ledger.append("user.reply", None, {"qid": qid, "answer": answer, "auto": auto})
         q, point = question.payload, question.payload.get("point")
-        if not auto and q.get("kind") == "approval" and point in HUMAN_REVIEW_GOALS \
-                and _own_answer(answer, q.get("options", [])):
+        if not auto and (rest := _after(answer, (OWN, OWN_EN))) is not None:
+            answer, own = rest, True
+        if own and not answer.strip():
+            raise ValueError("write your own answer, not just the option")
+        if not auto and q.get("purpose") == "human_review":
+            rest = _after(answer, (OVERRIDE, OVERRIDE_EN))
+            if rest is not None and not rest.strip():
+                raise ValueError("say why you do not adopt the review")
+            answer = answer if rest is None else rest
+        self.ledger.append("user.reply", None, {"qid": qid, "answer": answer, "auto": auto})
+        if not auto and own and q.get("kind") == "approval" and point in HUMAN_REVIEW_GOALS:
             self.ledger.append("lab.human_input", None, {
                 "point": point, "source": "reply", "qid": qid, "text": answer.strip()})
 
@@ -962,8 +991,8 @@ class Lab:
         for qid, ev in self.questions().items():
             hours = (now - ev.ts).total_seconds() / 3600
             if hours >= charter.approval_timeout_hours:
-                if charter.on_timeout == "suspend" or autonomy.human_decides(
-                        charter, str(ev.payload.get("point", ""))):
+                point = ev.payload.get("point") or ev.payload.get("reviews_point") or ""
+                if charter.on_timeout == "suspend" or autonomy.human_decides(charter, point):
                     return self._suspend(f"No answer to {qid} within "
                                          f"{charter.approval_timeout_hours:g} hours.")
                 self.reply(qid, ev.payload["default"], auto=True)
@@ -1087,7 +1116,7 @@ class Lab:
                 continue
             minutes = max(1.0, min(float(o["minutes"]), MAX_ORDER_MINUTES, remaining_minutes))
             kind = o.get("kind", "work")
-            if (gate := self._gate(autonomy.stage_of(o), charter)):
+            if (gate := self._gate(autonomy.stage_of(o), charter, o)):
                 self._reject(oid, gate)
             elif kind == "engine":
                 self._submit_engine(oid, o, minutes)
@@ -1195,6 +1224,7 @@ class Lab:
         if self.memory is not None and (hits := self.memory.search(o["goal"], MEMORY_PER_ORDER)):
             extra["memory"] = memory_brief(hits)
             self.ledger.append("memory.attached", oid, {"ids": [e.id for e in hits]})
+        self._memory_problems()
         return WorkOrder(oid, role, executor, o["goal"], tuple(o["deliverables"]),
                          o["acceptance"], Limits(int(minutes * 60)), inputs=tuple(o["inputs"]),
                          params={**extra, **(params or {})})
@@ -1429,17 +1459,21 @@ class Lab:
                               "the project waits for you."))
         parts = [summary[:SUMMARY_MAX_CHARS], *notes, details, "---", payload["text"],
                  *materials]
-        return {**payload, "asked": payload["text"],
+        options = list(payload.get("options", []))
+        if point in HUMAN_REVIEW_GOALS:
+            options.append(pick(lang, OWN, OWN_EN))
+        return {**payload, "asked": payload["text"], "options": options,
                 "text": "\n\n".join(p for p in parts if p)}
 
     # ---- approval gates and the review of the user's own decisions ----------------------
 
-    def _gate(self, stage: str, charter: Charter) -> str:
+    def _gate(self, stage: str, charter: Charter, order: Mapping[str, Any] | None = None
+              ) -> str:
         """Why an order of ``stage`` may not start now ("" if it may)."""
         if charter.entry in autonomy.SURVEY_ONLY and stage in autonomy.SURVEY_ONLY_STAGES:
             return (f"this is a novelty-search project: the {stage} stage is not part of it "
                     "(survey and report only)")
-        waiting = [p for p in autonomy.blocking_points(stage, charter)
+        waiting = [p for p in autonomy.blocking_points(stage, charter, order)
                    if not self.approved(p, charter)]
         if not waiting:
             return ""
@@ -1550,6 +1584,7 @@ class Lab:
             adopted = answer in (ADOPT, ADOPT_EN)
             self.ledger.append("lab.human_review_answer", None, {
                 "qid": q["qid"], "point": q["reviews_point"], "adopted": adopted,
+                "auto": bool(e.payload.get("auto")),
                 "reason": "" if adopted else answer, "review": q["review"]})
             if not adopted:
                 self.ledger.append("user.override", None, {
@@ -1829,14 +1864,15 @@ def _exclusive(order: WorkOrder) -> bool:
     return order.role in EXCLUSIVE_ROLES or order.executor.startswith("ai-scientist")
 
 
-def _own_answer(answer: str, options: Sequence[str]) -> bool:
-    """Whether a reply is the user's own content rather than one of the offered options
-    (a short reply naming an option, like "B" or "选 B", is a choice)."""
-    text = answer.strip().lower()
-    if len(text) <= 12:
-        return False
-    return not any(o.strip().lower() and (o.strip().lower() in text or text in o.strip().lower())
-                   for o in options)
+def _after(answer: str, labels: Sequence[str]) -> str | None:
+    """What follows one of ``labels`` (or its text before the colon) at the start of
+    ``answer``, or None when the answer does not start with any of them."""
+    text = answer.strip()
+    for label in labels:
+        for head in (label, label.rstrip(":：").split("（")[0].split(" (")[0]):
+            if head and text.lower().startswith(head.lower()):
+                return text[len(head):].lstrip(" :：,，;；-—")
+    return None
 
 
 def _confirms_finish(e: Event) -> bool:

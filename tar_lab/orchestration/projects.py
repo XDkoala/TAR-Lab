@@ -300,13 +300,14 @@ def pending(root: Path) -> dict[str, Any]:
                 "questions": project_json(lab)["open_questions"]}
 
 
-def answer(root: Path, qid: str, text: str) -> dict[str, Any]:
-    """Answer an intake question or an open question (approvals included)."""
+def answer(root: Path, qid: str, text: str, *, own: bool = False) -> dict[str, Any]:
+    """Answer an intake question or an open question (approvals included). ``own`` marks
+    the user's own topic, plan or claims, which a reviewer then checks."""
     with _lab(root) as lab:
         if any(q.qid == qid for q in lab.intake().open):
             lab.answer_intake(qid, text)
             return {"qid": qid, "intake": lab.intake().to_dict()}
-        lab.reply(qid, text)
+        lab.reply(qid, text, own=own)
         return {"qid": qid, "intake": None}
 
 
@@ -363,7 +364,7 @@ def disclose(root: Path, fmt: str = "generic", lang: str | None = None,
         events = lab.ledger.events()
         data = disclosure.collect(events, lab.ledger.orders(),
                                   lambda n: describe_executor(lab, n),
-                                  lab.kernel.project.workspace, lab.ledger.path)
+                                  lab.kernel.project.workspace)
         out = out_dir or lab.kernel.project.workspace / "reports"
         out.mkdir(parents=True, exist_ok=True)
         suffix = "" if fmt == "generic" else f"_{fmt}"
@@ -371,11 +372,10 @@ def disclose(root: Path, fmt: str = "generic", lang: str | None = None,
         statement.write_text(disclosure.render(data, charter, fmt, language), encoding="utf-8")
         (out / "ai_disclosure.json").write_text(
             json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        (out / "ai_disclosure_evidence.jsonl").write_text(disclosure.evidence(events),
-                                                         encoding="utf-8")
+        (out / disclosure.EVIDENCE_FILE).write_bytes(disclosure.evidence(events).encode())
         lab.ledger.append("disclosure.exported", None, {"format": fmt, "file": str(statement)})
         return {"statement": str(statement), "data": str(out / "ai_disclosure.json"),
-                "evidence": str(out / "ai_disclosure_evidence.jsonl")}
+                "evidence": str(out / disclosure.EVIDENCE_FILE)}
 
 
 def say(root: Path, text: str, *, now: bool = False) -> dict[str, Any]:

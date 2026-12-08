@@ -28,6 +28,9 @@ TOPIC_GIVEN = frozenset({"review"})
 SURVEY_ONLY = frozenset({"novelty"})
 SURVEY_ONLY_STAGES = frozenset({"experiment", "analysis", "paper"})
 DESIGN_CHECK = "design_check"
+# A project from a paper reproduces it first; the user chose that paper, so reproduction does
+# not wait for the topic approval, which settles the improvement direction instead.
+REPRODUCTION = "reproduction"
 
 
 # How far along the work a stage is; an order counts as the furthest stage any sign puts it in.
@@ -64,10 +67,21 @@ def stage_of(order: Mapping[str, object]) -> Stage:
     return max(signs, key=lambda s: _RANK[s])
 
 
-def blocking_points(stage: str, charter: Charter) -> list[ApprovalPoint]:
-    """Approval points of ``charter`` that gate ``stage``."""
+def reproduces(order: Mapping[str, object]) -> bool:
+    """Whether every deliverable of ``order`` is reproduction work (a path naming it)."""
+    raw = order.get("deliverables")
+    deliverables = [str(d) for d in raw] if isinstance(raw, list | tuple) else []
+    return bool(deliverables) and all(REPRODUCTION in d for d in deliverables)
+
+
+def blocking_points(stage: str, charter: Charter, order: Mapping[str, object] | None = None
+                    ) -> list[ApprovalPoint]:
+    """Approval points of ``charter`` that gate ``stage`` (for ``order``, if given)."""
+    topic_given = charter.entry in TOPIC_GIVEN or (
+        charter.entry == "paper" and order is not None and reproduces(order)
+        and stage != "paper")
     return [p for p in charter.approval_points if stage in GATES.get(p, frozenset())
-            and not (p == "topic" and charter.entry in TOPIC_GIVEN)]
+            and not (p == "topic" and topic_given)]
 
 
 def human_decides(charter: Charter, point: str) -> bool:

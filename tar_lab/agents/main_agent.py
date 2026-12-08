@@ -113,8 +113,8 @@ Rules:
   `objections` (the strongest case against your recommendation, or against the user's own
   choice when the user made one; never empty). The platform holds back an approval missing
   either of the last two. Plain questions leave the four fields empty.
-- When the user gives their own answer instead of an option (their own topic, design or
-  claims) or submits a document, the platform has a reviewer check it before the gated
+- When the user gives their own answer (the "my own" option the platform adds to topic,
+  experiment-plan, claims and final-paper approvals) or submits a document, the platform has a reviewer check it before the gated
   work may start, and asks the user whether to adopt the review ("## Human input" in the
   state). Wait for that; do not argue the same point again afterwards.
 - Research memory: what earlier projects learned is listed under "## Research memory" when
@@ -374,8 +374,11 @@ ENTRY_NOTES: dict[str, str] = {
     "paper": (
         "This project starts from a paper (`inputs/`). Reproduce its main results first: "
         "`reports/reproduction.md` compares the reproduced numbers with the paper's and "
-        "explains every gap. Then continue as an ordinary project that improves on it, "
-        "unless the charter's goal is the reproduction alone."),
+        "explains every gap. Reproduction orders (every deliverable under a path naming "
+        "`reproduction`, e.g. `code/reproduction/`, `results/reproduction/`, "
+        "`reports/reproduction.md`) do not wait for the topic approval; that approval settles "
+        "the improvement direction, after the reproduction. Then continue as an ordinary "
+        "project that improves on it, unless the charter's goal is the reproduction alone."),
     "review": (
         "This project answers reviews of an existing paper (`inputs/`: the reviews and the "
         "paper). The topic is given. Deliver `reports/review_response.md` (every point, "

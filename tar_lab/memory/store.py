@@ -55,9 +55,24 @@ class Entry:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Entry:
-        return cls(**{**data, "sources": tuple(data.get("sources", ())),
-                      "tags": tuple(data.get("tags", ()))})
+    def from_dict(cls, data: Any) -> Entry:
+        """An entry from its JSON; fields this version does not know are ignored. Raises
+        ValueError when a required field is missing or has the wrong type."""
+        known = ({k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+                 if isinstance(data, dict) else {})
+        wrong = [f"`{n}` must be a string" for n in ("id", "kind", "title", "text", "created",
+                                                      "status", "stale_reason")
+                 if n in known and not isinstance(known[n], str)]
+        wrong += [f"`{n}` must be {what}" for n, kinds, what in (
+            ("project", dict, "an object"), ("sources", list | tuple, "a list"),
+            ("tags", list | tuple, "a list")) if n in known and not isinstance(known[n], kinds)]
+        if missing := [n for n in ("id", "kind", "title", "text") if n not in known]:
+            wrong.insert(0, "not a JSON object" if not isinstance(data, dict)
+                         else f"missing {', '.join(missing)}")
+        if wrong:
+            raise ValueError("; ".join(wrong))
+        return cls(**{"project": {}, **known, "sources": tuple(known.get("sources", ())),
+                      "tags": tuple(known.get("tags", ()))})
 
     def line(self, width: int = 400) -> str:
         stale = f" STALE ({self.stale_reason})" if self.status == "stale" else ""
@@ -77,6 +92,9 @@ def tokens(text: str) -> set[str]:
 @dataclass
 class Memory:
     root: Path = field(default_factory=default_dir)
+    # Files the last read skipped or read only in part (hand edits that went wrong): one line
+    # each, for the user to fix. A broken file never stops the rest of the memory.
+    problems: list[str] = field(default_factory=list)
 
     def _path(self, entry_id: str) -> Path:
         if not re.fullmatch(r"m[0-9a-f]{8,}", entry_id):
@@ -93,32 +111,60 @@ class Memory:
         self._write(entry)
         return entry
 
-    def _write(self, entry: Entry) -> None:
+    def _write(self, entry: Entry, keep: dict[str, Any] | None = None) -> None:
+        """Write ``entry``, keeping the fields of ``keep`` (the file as read) it does not know."""
         self.root.mkdir(parents=True, exist_ok=True)
         path = self._path(entry.id)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(entry.to_dict(), ensure_ascii=False, indent=2),
+        tmp.write_text(json.dumps({**(keep or {}), **entry.to_dict()}, ensure_ascii=False,
+                                  indent=2),
                        encoding="utf-8")
         tmp.replace(path)
+
+    def _read(self, path: Path) -> tuple[Entry, dict[str, Any]]:
+        """The entry in ``path`` and its raw JSON; ValueError says what is wrong with it."""
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"unreadable: {exc}") from exc
+        entry = Entry.from_dict(raw)
+        if entry.id != path.stem:
+            raise ValueError(f"`id` {entry.id!r} does not match the file name")
+        return entry, raw
 
     def get(self, entry_id: str) -> Entry:
         path = self._path(entry_id)
         if not path.is_file():
             raise KeyError(f"no memory entry {entry_id}")
-        return Entry.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        return self._read(path)[0]
 
     def entries(self, *, stale: bool = True) -> list[Entry]:
+        """Every readable entry; files that cannot be read are skipped and listed in
+        ``problems``, as are fields this version ignores."""
+        self.problems = []
         if not self.root.is_dir():
             return []
-        found = [Entry.from_dict(json.loads(p.read_text(encoding="utf-8")))
-                 for p in sorted(self.root.glob("m*.json"))]
+        found = []
+        for p in sorted(self.root.glob("m*.json")):
+            try:
+                entry, raw = self._read(p)
+            except ValueError as exc:
+                self.problems.append(f"{p.name}: skipped ({exc})")
+                continue
+            if extra := sorted(set(raw) - set(Entry.__dataclass_fields__)):
+                self.problems.append(f"{p.name}: ignored unknown fields {', '.join(extra)}")
+            found.append(entry)
         return sorted((e for e in found if stale or e.status == "active"),
                       key=lambda e: e.created)
 
     def retire(self, entry_id: str, reason: str) -> Entry:
         """Mark an entry overturned by later results; it stays, flagged, with the reason."""
-        entry = replace(self.get(entry_id), status="stale", stale_reason=reason.strip())
-        self._write(entry)
+        path = self._path(entry_id)
+        if not path.is_file():
+            raise KeyError(f"no memory entry {entry_id}")
+        current, raw = self._read(path)
+        entry = replace(current, status="stale", stale_reason=reason.strip())
+        self._write(entry, keep=raw)
         return entry
 
     def delete(self, entry_id: str) -> None:

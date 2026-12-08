@@ -34,7 +34,7 @@ from rich.table import Table
 from rich.text import Text
 
 from tar_lab.i18n import Terms, language, set_language, tr
-from tar_lab.orchestration.lab import Lab
+from tar_lab.orchestration.lab import OVERRIDE, OVERRIDE_EN, OWN, OWN_EN, Lab
 
 from . import render
 from .state import ProjectState, ProjectView
@@ -483,14 +483,22 @@ class Tui:
                                      "Type your question or view for the main agent; the "
                                      "approval waits for your answer.")))
             return
-        if picked == "\0custom":
+        own = picked in (OWN, OWN_EN)
+        if picked == "\0custom" or own or picked in (OVERRIDE, OVERRIDE_EN):
+            ask = (tr("你自己的方案 › ", "Your own › ") if own else
+                   tr("你的回答 › ", "Your answer › ") if picked == "\0custom" else
+                   tr("不采纳的理由 › ", "Why not adopt › "))
             try:
-                picked = prompt(tr("你的回答 › ", "Your answer › "), style=STYLE).strip()
+                text = prompt(ask, style=STYLE).strip()
             except (KeyboardInterrupt, EOFError):
                 return
-            if not picked:
+            if not text:
                 return
-        self.lab.reply(qid, picked)
+            picked = text
+        try:
+            self.lab.reply(qid, picked, own=own)
+        except ValueError as exc:
+            self.emit(render._sub(str(exc), "yellow"))
 
     def cmd_now(self, arg: str) -> None:
         self.send(arg, now=True)

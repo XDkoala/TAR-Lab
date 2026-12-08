@@ -2,6 +2,7 @@
 the user's own decisions, research memory, AI-use disclosure, digests, entry points and the
 trust evaluation set."""
 
+import hashlib
 import json
 from collections.abc import Sequence
 from datetime import timedelta
@@ -136,7 +137,7 @@ def test_level_cannot_drop_its_points_through_a_charter_change(tmp_path: Path) -
 
 def _disclosed(lab: Lab) -> dict[str, Any]:
     return disclosure.collect(lab.ledger.events(), lab.ledger.orders(), lambda n: {},
-                              lab.kernel.project.workspace, lab.ledger.path)
+                              lab.kernel.project.workspace)
 
 
 def _proposal(lab: Lab) -> str:
@@ -249,10 +250,14 @@ def test_users_own_plan_is_reviewed_before_the_gated_work(tmp_path: Path) -> Non
     lab.step()
     [(qid, _)] = lab.questions().items()
     assert lab._gate("experiment", lab.charter())  # type: ignore[arg-type]
-    lab.reply(qid, "revise")  # an option: a choice, not the user's own content
+    options = lab.questions()[qid].payload["options"]
+    assert options[-1] == "我自己给出（写在冒号后面）："
+    lab.reply(qid, "我选择 revise，因为它更可行一些")  # naming an option, with a reason
     assert not lab._events("lab.human_input")
     lab.ledger.append("user.question", None, {**ask("experiment_plan"), "qid": "q2"})
-    lab.reply("q2", "I will run ten seeds per arm on held-out layouts only, see my notes")
+    with pytest.raises(ValueError):
+        lab.reply("q2", "我自己给出：")  # the option without content
+    lab.reply("q2", "我自己给出：I will run ten seeds per arm on held-out layouts only")
     [human] = lab._events("lab.human_input")
     charter = lab.charter()
     assert charter is not None and not lab.approved("experiment_plan", charter)
@@ -263,12 +268,40 @@ def test_users_own_plan_is_reviewed_before_the_gated_work(tmp_path: Path) -> Non
     adopt = lab.questions()[f"h{human.seq}-reviewer-adopt"]
     assert "one per arm is too few" in adopt.payload["text"]
     assert "experiment_plan" in lab._gate("experiment", charter)
-    lab.reply(adopt.payload["qid"], "seeds are limited by the GPU budget")
+    with pytest.raises(ValueError):
+        lab.reply(adopt.payload["qid"], OVERRIDE)  # not adopting needs a reason
+    lab.reply(adopt.payload["qid"], "不采纳：seeds are limited by the GPU budget")
     lab.step()
     [override] = lab._events("user.override")
     assert override.payload["reason"] == "seeds are limited by the GPU budget"
     assert lab.approved("experiment_plan", charter) and not lab._gate("experiment", charter)
     assert "review NOT adopted" in model.prompts[-1]
+
+
+def test_own_flag_and_plain_long_replies(tmp_path: Path) -> None:
+    model = FakeModel([decision()] * 4)
+    lab, _ = make_lab(tmp_path, model)
+    for qid in ("q1", "q2"):
+        lab.ledger.append("user.question", None, {**ask("experiment_plan"), "qid": qid})
+    lab.reply("q1", "Option B please, it looks better")
+    assert not lab._events("lab.human_input")
+    lab.reply("q2", "ten seeds, held-out layouts", own=True)
+    [human] = lab._events("lab.human_input")
+    assert human.payload["text"] == "ten seeds, held-out layouts"
+
+
+def test_human_level_review_adoption_is_never_a_timeout_default(tmp_path: Path) -> None:
+    clock = Clock()
+    model = FakeModel([decision()] * 6, charter={**CHARTER, "autonomy": "human"})
+    lab, _ = make_lab(tmp_path, model, [WorkResult("done", "fine")], clock=clock)
+    plan = tmp_path / "plan.md"
+    plan.write_text("my plan")
+    e = lab.submit_document("experiment_plan", plan)
+    steps(lab, 3)
+    assert f"h{e.seq}-reviewer-adopt" in lab.questions()
+    clock.offset = timedelta(hours=80)
+    assert lab.step() == "suspended"
+    assert not lab._events("lab.human_review_answer")
 
 
 def test_submitted_document_settles_the_point_after_review(tmp_path: Path) -> None:
@@ -324,6 +357,23 @@ def test_memory_store_search_retire_delete(tmp_path: Path) -> None:
         mem.get("../../etc/passwd")
     with pytest.raises(ValueError):
         mem.add("gossip", "t", "x", proj)
+
+
+def test_a_broken_memory_file_is_skipped_and_reported(tmp_path: Path) -> None:
+    mem = Memory(tmp_path / "mem")
+    good = mem.add("lesson", "seeds", "use five seeds", {"title": "A"})
+    raw = json.loads((mem.root / f"{good.id}.json").read_text())
+    (mem.root / f"{good.id}.json").write_text(json.dumps({**raw, "note": "mine"}))
+    (mem.root / "m0000000001.json").write_text("{not json")
+    (mem.root / "m0000000002.json").write_text(json.dumps({"id": "m0000000002"}))
+    assert [e.id for e in mem.search("seeds")] == [good.id]
+    assert len(mem.problems) == 3 and any("unknown fields note" in p for p in mem.problems)
+    mem.retire(good.id, "overturned")
+    assert json.loads((mem.root / f"{good.id}.json").read_text())["note"] == "mine"
+    model = FakeModel([decision()] * 3)
+    lab, sent = make_lab(tmp_path / "p", model, memory=mem)
+    assert [e.payload["problems"] for e in lab._events("memory.problems")] == [mem.problems]
+    assert any("files to fix" in m for m in sent)
 
 
 def test_memory_closes_the_loop_across_projects(tmp_path: Path) -> None:
@@ -387,7 +437,7 @@ def test_disclosure_matches_the_ledger(tmp_path: Path) -> None:
     steps(lab, 3)
     events, orders = lab.ledger.events(), lab.ledger.orders()
     data = disclosure.collect(events, orders, lambda n: {"params": "effort=medium"},
-                              lab.kernel.project.workspace, lab.ledger.path)
+                              lab.kernel.project.workspace)
     [worker] = [t for t in data["tools"] if t["executor"] == "fake"]
     assert worker["roles"] == ["writer"] and worker["orders"] == 1
     assert worker["input_tokens"] == 100 and worker["params"] == "effort=medium"
@@ -396,7 +446,15 @@ def test_disclosure_matches_the_ledger(tmp_path: Path) -> None:
         "pi.decision", "intake.questions", "intake.draft"))
     assert data["human_decisions"][0]["what"] == "charter confirmed"
     assert data["overrides"][0]["reason"] == "data says so"
-    assert data["hashes"]["ledger.sqlite"]
+    assert data["ledger_seq"] == max(e.seq for e in events)
+    assert data["hashes"][disclosure.EVIDENCE_FILE] == hashlib.sha256(
+        disclosure.evidence(events).encode()).hexdigest()
+    out = projects.disclose(lab.kernel.project.root)  # the export itself is logged afterwards
+    written = Path(out["evidence"]).read_bytes()
+    exported = json.loads(Path(out["data"]).read_text())
+    assert hashlib.sha256(written).hexdigest() == exported["hashes"][disclosure.EVIDENCE_FILE]
+    rebuilt = [e for e in Ledger(lab.ledger.path).events() if e.seq <= exported["ledger_seq"]]
+    assert disclosure.evidence(rebuilt).encode() == written
     for fmt in disclosure.FORMATS:
         text = disclosure.render(data, lab.charter(), fmt, "zh")
         assert ("data says so" in text) or fmt == "paper"
@@ -427,6 +485,19 @@ def test_digest_after_the_interval_only_when_there_is_news(tmp_path: Path) -> No
 
 
 # ---- entry points -----------------------------------------------------------------------------
+
+def test_paper_entry_reproduces_before_the_topic_approval() -> None:
+    paper = Charter.from_dict({**CHARTER, "idea": "x", "entry": "paper"})
+    repro = {"role": "engineer", "deliverables": ["code/reproduction/run.py",
+                                                  "results/reproduction/table1.json"]}
+    improve = {"role": "engineer", "deliverables": ["results/improved.json"]}
+    assert autonomy.blocking_points(autonomy.stage_of(repro), paper, repro) == []
+    assert autonomy.blocking_points(autonomy.stage_of(improve), paper, improve) == ["topic"]
+    idea = Charter.from_dict({**CHARTER, "idea": "x"})
+    assert autonomy.blocking_points(autonomy.stage_of(repro), idea, repro) == ["topic"]
+    human = Charter.from_dict({**CHARTER, "idea": "x", "entry": "paper", "autonomy": "human"})
+    assert autonomy.blocking_points("experiment", human, repro) == ["experiment_plan"]
+
 
 def test_entries_copy_inputs_and_shape_the_intake(tmp_path: Path) -> None:
     old, _ = make_lab(tmp_path / "old", FakeModel([decision([order()]), decision()]),

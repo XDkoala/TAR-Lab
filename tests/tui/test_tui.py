@@ -168,7 +168,7 @@ class FakeLab:
         self.calls.append(("say", (text, now)))
         self.ledger.append("user.message", None, {"text": text, "now": now})
 
-    def reply(self, qid: str, answer: str) -> None:
+    def reply(self, qid: str, answer: str, *, own: bool = False) -> None:
         self.calls.append(("reply", (qid, answer)))
         self.ledger.append("user.reply", None, {"qid": qid, "answer": answer, "auto": False})
 

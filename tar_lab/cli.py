@@ -270,7 +270,11 @@ def _lab_command(args: argparse.Namespace) -> int:
               "gates starts.")
         return 0
     if args.group == "reply":
-        lab.reply(args.qid, args.answer)
+        try:
+            lab.reply(args.qid, args.answer, own=args.own)
+        except ValueError as exc:
+            print(f"Not recorded: {exc}.", file=sys.stderr)
+            return 2
         print(f"Answer recorded for {args.qid}.")
         return 0
     if args.group == "resume":
@@ -658,6 +662,8 @@ def build_parser() -> argparse.ArgumentParser:
     reply.add_argument("project", type=Path)
     reply.add_argument("qid")
     reply.add_argument("answer")
+    reply.add_argument("--own", action="store_true",
+                       help="the answer is your own topic, plan or claims (a reviewer checks it)")
 
     project = groups.add_parser("project", help="research projects").add_subparsers(
         dest="command", required=True)
@@ -978,6 +984,9 @@ def _memory_command(args: argparse.Namespace) -> int:
     except (KeyError, ValueError) as exc:
         print(str(exc).strip("'\""), file=sys.stderr)
         return 1
+    finally:
+        for problem in memory.problems:
+            print(f"warning: {memory.root}/{problem}", file=sys.stderr)
     return 0
 
 

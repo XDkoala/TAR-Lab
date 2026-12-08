@@ -46,6 +46,7 @@ EVIDENCE_KINDS = frozenset({
     "lab.charter_proposal", "lab.charter_proposal_answer",
     "eval.verified", "review.same_family", "memory.attached", "memory.accepted"})
 HASHED = ("paper/main.pdf", "paper/main.tex", "paper/refs.bib")
+EVIDENCE_FILE = "ai_disclosure_evidence.jsonl"
 
 
 @dataclass(frozen=True)
@@ -73,8 +74,7 @@ def _sha256(path: Path) -> str | None:
 
 
 def collect(events: Sequence[Event], orders: Mapping[str, OrderState],
-            describe: Callable[[str], Mapping[str, str]], workspace: Path,
-            ledger_path: Path) -> dict[str, Any]:
+            describe: Callable[[str], Mapping[str, str]], workspace: Path) -> dict[str, Any]:
     """The disclosure's facts. ``describe(executor)`` gives what the current configuration
     knows about an executor (``url``, ``params``), used where the ledger has no record."""
     by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -165,7 +165,11 @@ def collect(events: Sequence[Event], orders: Mapping[str, OrderState],
     return {"tools": tools, "human_decisions": decisions, "agent_charter_changes": agent_changes,
             "overrides": overrides,
             "checks": checks,
-            "hashes": {"ledger.sqlite": _sha256(ledger_path),
+            # The ledger keeps growing (this export is recorded in it too), so a hash of the
+            # whole file is stale at once. The evidence file is fixed instead: it can be
+            # rebuilt from the ledger's events up to ``ledger_seq`` and must match its hash.
+            "ledger_seq": max((e.seq for e in events), default=0),
+            "hashes": {EVIDENCE_FILE: hashlib.sha256(evidence(events).encode()).hexdigest(),
                        **{rel: h for rel in HASHED if (h := _sha256(workspace / rel))}}}
 
 
@@ -245,6 +249,9 @@ def render(data: Mapping[str, Any], charter: Charter | None, fmt: str, lang: str
         lines.append("- " + ("账本中没有模型调用记录。" if zh else "No model call is recorded."))
     lines += ["", *_decision_lines(data, zh), "", *_check_lines(data, zh), "",
               f"## {'文件指纹 (SHA-256)' if zh else 'Fingerprints (SHA-256)'}",
+              (f"证据文件取自账本第 1 至第 {data['ledger_seq']} 条事件，可从账本重新生成并核对指纹。"
+               if zh else f"The evidence file covers ledger events 1 to {data['ledger_seq']}; "
+                          "it can be rebuilt from the ledger and checked against its hash."),
               *(f"- {k}: {v}" for k, v in data["hashes"].items())]
     return "\n".join(lines) + "\n"
 
