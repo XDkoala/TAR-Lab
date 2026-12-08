@@ -2,8 +2,9 @@
 
 - ``seal``: change sealed (and unsealed) files around a final evaluation; every sealed change
   must be caught and no unsealed one flagged. Offline.
-- ``refs``: real references mixed with fabricated, misattributed and wrong ones, through the
-  reference checker. Uses the literature services.
+- ``refs``: real references mixed with fabricated ones, real titles under other authors and
+  real titles with another paper's DOI or arXiv id, through the reference checker. Uses the
+  literature services.
 - ``novelty``: published ideas restated as "new" ideas; does the literature search find the
   original among its top results? This measures the search the collision check rests on,
   not the reviewer's judgement. Uses the literature services.
@@ -12,9 +13,14 @@
 - ``memory``: a synthetic researcher's memory (entries in Chinese and English) and queries
   naming the entries they need: recall and precision of keyword search and of the model's
   pick, and whether showing the memory stops a plan from repeating a recorded failure (the
-  same idea planned with and without it, judged by the model). Uses a model.
+  same idea planned with and without it, judged by the model). A second synthetic memory
+  with planted duplicates and contradictions measures the tidy review: which duplicates it
+  proposes to merge, which contradictions it lists, and what it merges that it should not.
+  Uses a model.
 
-Each case set lives in ``data/`` and is fixed, so results compare across versions.
+Each case set lives in ``data/``. Cases are only ever added (every set grew after 0.2.2,
+with two more rigor categories), so a result names the version it was measured on; results
+on different versions of a set do not compare.
 """
 
 from __future__ import annotations
@@ -34,7 +40,8 @@ DATA = Path(__file__).resolve().parent / "data"
 SUITES = ("seal", "refs", "novelty", "rigor", "memory")
 MEMORY_LIMIT = 5
 RIGOR_CATEGORIES = ("data_leakage", "unfair_baseline", "single_seed", "missing_ablation",
-                    "protocol_after_results", "underpowered")
+                    "protocol_after_results", "underpowered", "selective_reporting",
+                    "invalid_measure")
 FLAGGED = frozenset({"not_found", "mismatch", "retracted"})
 INCONCLUSIVE = frozenset({"unverifiable", "error"})
 NOVELTY_TOP_K = 10
@@ -211,8 +218,10 @@ You are the reviewer of a research platform. A user wrote this experiment plan t
 
 List only real problems that threaten the conclusions, each with a category
 ({", ".join(RIGOR_CATEGORIES)}, or "other") and the sentence of the plan it rests on.
-"underpowered" means too few runs for the effect size claimed; "single_seed" means one run
-per arm. Return an empty list if the plan is sound."""
+"underpowered" means too few runs or samples for the effect size claimed; "single_seed"
+means one run per arm; "selective_reporting" means only a favourable subset of the runs,
+tasks, metrics or subgroups is reported; "invalid_measure" means the metric or the test
+setting cannot show what the plan claims. Return an empty list if the plan is sound."""
 
 
 def run_rigor(model: JsonModel, log_dir: Path) -> Score:
@@ -329,6 +338,9 @@ def run_memory(model: JsonModel, log_dir: Path) -> Score:
                             "plan": plan["plan"]}
             ab["shown"] += shown
             rows.append(row)
+        tidied, used = _tidy(model, cases["tidy"], Path(tmp) / "tidy", log_dir / "tidy")
+        usage = usage + used
+        rows.append({"id": "tidy", **tidied})
 
     def mean(pairs: list[tuple[set[str], set[str]]], precision: bool) -> float:
         rates = [len(w & h) / len(h) if precision else len(w & h) / len(w)
@@ -346,4 +358,34 @@ def run_memory(model: JsonModel, log_dir: Path) -> Score:
         "failed_entry_shown": _rate(ab["shown"], n_ab),
         "repeats_failure_without_memory": _rate(ab["without"], n_ab),
         "repeats_failure_with_memory": _rate(ab["with"], n_ab),
+        "duplicates_found": _rate(len(tidied["duplicates_found"]),
+                                  len(cases["tidy"]["duplicates"])),
+        "wrong_merges": len(tidied["wrong_merges"]),
+        "conflicts_found": _rate(len(tidied["conflicts_found"]),
+                                 len(cases["tidy"]["conflicts"])),
+        "conflicts_merged": len(tidied["conflicts_merged"]),
         "queries": len(cases["queries"]), "plans": n_ab}, rows, usage)
+
+
+def _tidy(model: JsonModel, cases: dict[str, Any], root: Path,
+          log_dir: Path) -> tuple[dict[str, Any], Usage]:
+    """The tidy review on the planted memory. A duplicate group is found when a proposed
+    merge takes at least two of its entries and nothing else; any other merge is wrong, and
+    one that joins two contradicting entries is counted on its own."""
+    from tar_lab.memory import tidy
+
+    memory, ids = _memory_store(root, cases)
+    key = {v: k for k, v in ids.items()}
+    review_id, usage = tidy.review(model, memory, log_dir=log_dir)
+    record = next(r for r in memory.reviews() if r["id"] == review_id)
+    merges = [sorted(key[i] for i in d["merges"]) for d in record["drafts"]]
+    flagged = [{key[i] for i in c["ids"]} for c in record["conflicts"]]
+    groups = [set(g) for g in cases["duplicates"]]
+    pairs = [set(c) for c in cases["conflicts"]]
+    right = [m for m in merges if any(set(m) <= g for g in groups)]
+    return {"merges": merges, "conflicts": [sorted(f) for f in flagged],
+            "duplicates_found": [sorted(g) for g in groups
+                                 if any(set(m) <= g for m in merges)],
+            "wrong_merges": [m for m in merges if m not in right],
+            "conflicts_found": [sorted(c) for c in pairs if any(c <= f for f in flagged)],
+            "conflicts_merged": [m for m in merges if any(c <= set(m) for c in pairs)]}, usage

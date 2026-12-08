@@ -44,7 +44,7 @@ def test_shown_and_used_entries_are_counted_per_project(tmp_path: Path) -> None:
     assert line["title"] and line["user"] == "ann"
     rows = projects.memory_stats(mem)
     assert [r["id"] for r in rows] == [wm, other] and rows[1]["used"] == 0
-    assert [e.id for e in mem.entries()] == [wm, other]  # the log is not an entry
+    assert {e.id for e in mem.entries()} == {wm, other}  # the log is not an entry
 
 
 def test_the_groups_usage_log_does_not_name_projects(tmp_path: Path) -> None:

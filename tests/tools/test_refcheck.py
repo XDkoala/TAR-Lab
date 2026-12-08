@@ -64,6 +64,22 @@ def test_judge() -> None:
     assert rc.judge(e["wake"], [retracted]).status == rc.RETRACTED
     assert rc.judge(e["fake"], []).status == rc.NOT_FOUND
     assert rc.judge(e["gym"], []).status == rc.UNVERIFIABLE
+    # A real title with another paper's identifier is a mismatch, whichever source knows
+    # the title; the right identifier, or a renamed preprint by the same author, is not.
+    clip = rec("Learning Transferable Visual Models From Natural Language Supervision",
+               "Alec Radford", source="arxiv")
+    v = rc.judge(e["iris"], [iris, clip], arxiv="2103.00020")
+    assert v.status == rc.MISMATCH and "arXiv 2103.00020" in v.detail and "Radford" in v.detail
+    dqn = rec("Human-level control through deep reinforcement learning", "Volodymyr Mnih",
+              source="crossref", doi="10.1038/nature14236")
+    v = rc.judge(e["iris"], [iris, dqn], doi="10.1038/nature14236")
+    assert v.status == rc.MISMATCH and "DOI 10.1038/nature14236" in v.detail
+    own = rec("Transformers are sample-efficient world models", "Vincent Micheli",
+              source="crossref", doi="10.1/iris")
+    assert rc.judge(e["iris"], [dqn, own], doi="10.1/iris").status == rc.VERIFIED
+    renamed = rec("Transformers are sample efficient world models for Atari", "Vincent Micheli",
+                  source="arxiv")
+    assert rc.judge(e["iris"], [iris, renamed], arxiv="2209.00588").status == rc.VERIFIED
     old = rec("Transformers are sample-efficient world models", "V. Micheli", year=2019)
     assert rc.judge(e["iris"], [old]).notes == ["year 2023 in the bib, 2019 in openalex"]
 

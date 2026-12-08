@@ -164,7 +164,7 @@ def test_briefing_keeps_only_statements_that_name_given_entries(tmp_path: Path) 
     assert "别人说过" not in pack.text and pack.dropped == 2
     assert "## 放弃过的方向和原因" in pack.text and "## 做过什么" not in pack.text
     assert "作者: ann" in pack.text and "已过时: 换了新版本环境" in pack.text
-    assert [e.id for e in pack.entries] == [failed, base] and pack.usage.total_tokens == 35
+    assert {e.id for e in pack.entries} == {failed, base} and pack.usage.total_tokens == 35
 
     english = onboard.write(model, bo, "world models", language="English",
                             log_dir=tmp_path / "log")

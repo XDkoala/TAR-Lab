@@ -27,7 +27,7 @@ assert str(site / "tar_lab" / "templates" / "venues" / "iclr") in V.facts("ICLR 
 assert (guides.VENUE_TEMPLATES / "iclr").is_dir()
 assert str(guides.ENGINE_EXAMPLE) not in guides.GUIDES["engineer"]
 from tar_lab.evals import trust
-assert Path(trust.__file__).resolve().is_relative_to(site) and len(trust.load("rigor")) == 8
+assert Path(trust.__file__).resolve().is_relative_to(site) and len(trust.load("rigor")) == 49
 print("ok")
 """
 

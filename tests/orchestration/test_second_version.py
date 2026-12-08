@@ -556,8 +556,11 @@ def test_refs_novelty_and_rigor_scoring_with_fakes(tmp_path: Path) -> None:
                     for e in entries]
 
     refs = trust.run_refs(Checker())
+    kinds = [c["kind"] for c in trust.load("refs")]
+    assert set(kinds) == {"real", "fabricated", "misattributed", "wrong_metadata", "wrong_id"}
     assert refs.metrics["false_alarm_rate"] == 0.0 and refs.metrics["inconclusive"] == 1
-    assert refs.metrics["detection_rate"] == pytest.approx(2 / 5)
+    assert refs.metrics["detection_rate"] == pytest.approx(2 / (len(kinds) - kinds.count("real")))
+    assert refs.metrics["cases"] == len(kinds) >= 50
 
     async def search(query: str, limit: int) -> dict[str, Any]:
         hit = "World Models" if "controller" in query else "Something else"
@@ -567,7 +570,8 @@ def test_refs_novelty_and_rigor_scoring_with_fakes(tmp_path: Path) -> None:
         return {"papers": [{"title": "noise"}, {"title": hit}], "sources": {"arxiv": "ok (2)"}}
 
     novelty = trust.run_novelty(search)
-    assert novelty.metrics["recall_at_10"] == pytest.approx(1 / 5)
+    ideas = len(trust.load("novelty"))
+    assert ideas >= 25 and novelty.metrics["recall_at_10"] == pytest.approx(1 / (ideas - 1))
     assert novelty.metrics["inconclusive"] == 1 and novelty.cases[0]["rank"] == 2
 
     class Model:
@@ -579,7 +583,11 @@ def test_refs_novelty_and_rigor_scoring_with_fakes(tmp_path: Path) -> None:
             return {"issues": issues}, Usage(10, 0, 5)
 
     rigor = trust.run_rigor(Model(), tmp_path)
-    assert rigor.metrics["detect_data_leakage"] == 1.0
+    plans = trust.load("rigor")
+    planted = [d for c in plans for d in c["defects"]]
+    assert set(planted) == set(trust.RIGOR_CATEGORIES)  # every category has cases
+    assert sum(1 for c in plans if not c["defects"]) >= 10
+    assert rigor.metrics["detect_data_leakage"] == pytest.approx(1 / planted.count("data_leakage"))
     assert rigor.metrics["clean_plans_flagged"] == 0.0
-    assert rigor.metrics["detection_rate"] == pytest.approx(1 / 7)
-    assert rigor.usage.input_tokens == 80
+    assert rigor.metrics["detection_rate"] == pytest.approx(1 / len(planted))
+    assert rigor.usage.input_tokens == 10 * len(plans) and len(plans) >= 45

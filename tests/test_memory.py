@@ -3,6 +3,7 @@ importing the user's own material, picking entries across languages, recording w
 entries shaped a decision, and the memory evaluation."""
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,7 +15,7 @@ from tar_lab.core import disclosure
 from tar_lab.core.pricing import project_spend
 from tar_lab.core.workorder import Usage, WorkResult
 from tar_lab.evals import trust
-from tar_lab.memory import ingest, recall
+from tar_lab.memory import ingest, recall, tidy
 from tar_lab.memory.store import Memory, profile_brief
 from tests.orchestration.test_lab import FakeModel, approve_topic, decision, make_lab, order
 
@@ -364,6 +365,15 @@ def test_memory_evaluation_scores_keywords_model_picks_and_plans(tmp_path: Path)
                          if any(f": {t}." in line for t, k in titles.items()
                                 if k in wanted[query])]
                 return {"picks": picks}, Usage(1, 0, 1)
+            if schema is tidy.SCHEMA:  # merges every planted group, flags every conflict
+                ids = {title: i for i, title in re.findall(
+                    r"^- \[(m[0-9a-f]+)\] .*?\d{4}-\d\d-\d\d: (.*?)\. \[", prompt, re.MULTILINE)}
+                by_key = {e["key"]: ids[e["title"]] for e in cases["tidy"]["entries"]}
+                return {"merges": [{"ids": [by_key[k] for k in g], "kind": "lesson",
+                                    "title": "merged", "text": "merged", "tags": [],
+                                    "why": "same"} for g in cases["tidy"]["duplicates"]],
+                        "conflicts": [{"ids": [by_key[k] for k in c], "what": "differ"}
+                                      for c in cases["tidy"]["conflicts"]]}, Usage(1, 0, 1)
             if schema is trust.PLAN_SCHEMA:
                 return {"plan": "AVOIDS" if "leads, not evidence" in prompt else "REPEATS"
                         }, Usage(1, 0, 1)
@@ -376,7 +386,32 @@ def test_memory_evaluation_scores_keywords_model_picks_and_plans(tmp_path: Path)
     assert m["repeats_failure_without_memory"] == 1.0
     assert m["repeats_failure_with_memory"] == 0.0
     assert m["keyword_recall"] < 1.0  # cross-language queries defeat keyword search
-    assert m["queries"] == 10 and score.usage.total_tokens > 0
+    assert m["duplicates_found"] == 1.0 and m["conflicts_found"] == 1.0
+    assert m["wrong_merges"] == 0 and m["conflicts_merged"] == 0
+    assert m["queries"] == 25 and m["plans"] == 10 and score.usage.total_tokens > 0
+
+
+def test_memory_evaluation_counts_wrong_merges(tmp_path: Path) -> None:
+    cases = json.loads((trust.DATA / "memory.json").read_text(encoding="utf-8"))["tidy"]
+
+    class Careless:
+        """Merges the first duplicate group, one contradicting pair and two unrelated entries."""
+
+        def ask(self, prompt: str, schema: dict[str, Any], **_: Any
+                ) -> tuple[dict[str, Any], Usage]:
+            ids = {title: i for i, title in re.findall(
+                r"^- \[(m[0-9a-f]+)\] .*?\d{4}-\d\d-\d\d: (.*?)\. \[", prompt, re.MULTILINE)}
+            by_key = {e["key"]: ids[e["title"]] for e in cases["entries"]}
+            groups = [cases["duplicates"][0][:2], cases["conflicts"][0],
+                      ["t_lora_rank", "t_seeds_cv"]]
+            return {"merges": [{"ids": [by_key[k] for k in g], "kind": "lesson", "title": "m",
+                                "text": "m", "tags": [], "why": "?"} for g in groups],
+                    "conflicts": []}, Usage(1, 0, 1)
+
+    got, _ = trust._tidy(Careless(), cases, tmp_path / "mem", tmp_path / "log")
+    assert got["duplicates_found"] == [sorted(cases["duplicates"][0])]
+    assert len(got["wrong_merges"]) == 2 and got["conflicts_found"] == []
+    assert got["conflicts_merged"] == [sorted(cases["conflicts"][0])]
 
 
 def test_cli_profile_import_drafts_and_accept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

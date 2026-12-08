@@ -6,8 +6,9 @@ data), its arXiv id (arXiv) and its title (DBLP, OpenAlex, Semantic Scholar). An
 - ``verified``: a record with the same title (fuzzy) and first author exists; differences
   in year or a retraction notice are reported;
 - ``retracted``: the record carries a retraction;
-- ``mismatch``: the DOI or arXiv id points to a different paper, or only a similar title
-  with other authors exists;
+- ``mismatch``: the DOI or arXiv id points to a different paper (also when the title itself
+  is a real paper's: a right title with a wrong identifier sends readers to the wrong
+  paper), or only a similar title with other authors exists;
 - ``not_found``: no database knows it;
 - ``unverifiable``: a web page, software or report with a URL that no database indexes
   (open it yourself);
@@ -230,6 +231,21 @@ def judge(entry: BibEntry, records: Sequence[Record], doi: str | None = None,
         if rec.retracted:
             return Verdict(entry.key, RETRACTED, f"{rec.source} records a retraction of "
                            f"this paper ({rec.doi or rec.url or rec.title})", rec, notes)
+        # The title is a real paper's; the entry's own identifier must lead to it too. A
+        # record under the identifier counts as the same paper when its title matches, or
+        # is close and has the first author (a preprint renamed on publication).
+        for label, under in ((f"DOI {doi}", [r for r in direct if doi and r.doi
+                                             and r.doi.lower() == doi.lower()]),
+                             (f"arXiv {arxiv}", [r for r in direct if r.source == "arxiv"])):
+            if under and not any(
+                    (sim := similarity(title, r.title)) >= TITLE_MATCH
+                    or (sim >= TITLE_SIMILAR and authors
+                        and authors[0] in [surname(a) for a in r.authors]) for r in under):
+                other = under[0]
+                return Verdict(entry.key, MISMATCH, f"this paper exists ({rec.source}), but "
+                               f"the entry's {label} is \"{other.title}\" "
+                               f"({', '.join(other.authors[:3])}, {other.year}); correct the "
+                               "identifier", other, notes)
         return Verdict(entry.key, VERIFIED, f"{rec.source}: {rec.title} ({rec.year})",
                        rec, notes)
     for rec in direct:
