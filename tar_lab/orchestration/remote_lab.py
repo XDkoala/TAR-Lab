@@ -18,6 +18,7 @@ suspended. Before that it brings ``results/`` back (except ``results/final/``, w
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from tar_lab.core.compute import LEASE_ENDED, LEASE_STARTED, open_leases
@@ -128,12 +129,17 @@ def ask_to_start(lab: Lab, host: Host, charter: Charter, worst: float,
     cost = (pick(lang, f"按 {host.price_note} 计，最多 {host.max_hours:g} 小时，最坏约 "
                        f"${worst:.2f}；"
                        + (f"空闲 {host.idle_minutes:g} 分钟后平台会关机。" if host.idle_minutes
-                          else "空闲不关机，到时长上限或项目结束、暂停时平台会关机。"),
+                          else "空闲不关机，到时长上限或项目结束、暂停时平台会关机。")
+                       + (f"平台失联且没有任务在跑超过 {host.watchdog_minutes:g} 分钟，"
+                          "机器会自行关机。" if host.watchdog_minutes else ""),
                  f"At {host.price_note}, at most {host.max_hours:g} h: worst case about "
                  f"${worst:.2f}; "
                  + (f"the platform stops it after {host.idle_minutes:g} idle minutes."
                     if host.idle_minutes else "it is not stopped for idleness, only at the "
-                    "cap or when the project ends or pauses.")) if host.billing == "hourly" else
+                    "cap or when the project ends or pauses.")
+                 + (f" Out of touch with the platform and with no job running for "
+                    f"{host.watchdog_minutes:g} minutes, it stops itself."
+                    if host.watchdog_minutes else "")) if host.billing == "hourly" else
             pick(lang, "预付费租用：平台不会关机，也不计入项目花费。",
                  "Prepaid rental: the platform does not stop it or count it as spend."))
     text = pick(lang, f"工单 {orders} 要用远程机器 {host.name}（{host.gpu}）。请在服务商的"
@@ -187,13 +193,21 @@ def start_lease(lab: Lab, host: Host, charter: Charter) -> None:
                                    {"order_id": o["order_id"], "dispatched": False})
                 lab._reject(o["order_id"], f"{host.name} is unreachable: {exc}")
         return
+    watchdog = ""
+    if host.platform_stops and host.watchdog_minutes:
+        try:
+            lab.remote_transport(host).start_watchdog(host.watchdog_minutes * 60)
+            watchdog = f"{host.watchdog_minutes:g} min"
+        except RemoteError as exc:
+            watchdog = f"not started: {str(exc)[:200]}"
+    lab._remote_contact = lab.clock()
     n = len(lab._events(LEASE_STARTED)) + 1
     lease = {"id": f"remote-{host.name}-{n}", "provider": "remote",
              "spec": {"gpu": host.gpu, "max_hours": host.max_hours},
              "usd_per_hour": host.marginal_usd_per_hour,
              "started_at": lab.clock().isoformat(), "status": "running", "ssh": host.ssh,
              "meta": {"host": host.name, "provider": host.provider, "billing": host.billing,
-                      "price": host.price_note, **facts}}
+                      "price": host.price_note, "watchdog": watchdog, **facts}}
     lab.ledger.append(LEASE_STARTED, None, {
         "lease": lease, "order_id": None, "max_hours": host.max_hours,
         "worst_case_usd": host.marginal_usd_per_hour * host.max_hours})
@@ -228,6 +242,7 @@ def remote_upkeep(lab: Lab) -> None:
         return stop_remote(lab, "the host is no longer configured")
     if (now - started).total_seconds() / 3600 >= host.max_hours:
         return stop_remote(lab, f"its {host.max_hours:g} h cap was reached")
+    _keep_in_touch(lab, host, now)
     if remote_busy(lab) or host.billing != "hourly" or not host.idle_minutes:
         return None
     last = max([started, *(e.ts for e in lab._events("remote.call", "order.finished",
@@ -243,6 +258,22 @@ def remote_upkeep(lab: Lab) -> None:
     if not running:
         stop_remote(lab, f"idle for {host.idle_minutes:g} minutes")
     return None
+
+def _keep_in_touch(lab: Lab, host: Host, now: datetime) -> None:
+    """Contact the machine a few times per watchdog period, so its watchdog (which stops a
+    machine the platform has abandoned) sees the project loop is alive, also while the
+    loop only waits for the user."""
+    if not (host.platform_stops and host.watchdog_minutes):
+        return
+    last = lab._remote_contact
+    if last is not None and (now - last).total_seconds() < host.watchdog_minutes * 60 / 4:
+        return
+    lab._remote_contact = now
+    try:
+        lab.remote_transport(host).contact()
+    except RemoteError:
+        pass  # unreachable for now: the next try is a quarter period later
+
 
 def stop_remote(lab: Lab, reason: str) -> None:
     """End the open remote lease: bring results back, stop the machine if billed by the
@@ -261,7 +292,7 @@ def stop_remote(lab: Lab, reason: str) -> None:
                                     exclude=("results/final",))
         except RemoteError as exc:
             problem = f"results not brought back: {exc}"
-        if host.billing == "hourly" and host.start == "manual":
+        if host.platform_stops:
             try:
                 done = transport.shutdown()
                 stopped = "stopped" if done.ok else f"stop failed: {done.stderr[:200]}"

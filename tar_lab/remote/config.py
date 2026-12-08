@@ -20,6 +20,8 @@ it with ``shutdown_command`` once it is idle or its time cap is reached::
     idle_minutes = 20         # stop after this long with no remote work (hourly billing);
                               # 0: never for idleness, only at max_hours or project end
     max_hours = 8             # hard cap per lease
+    watchdog_minutes = 60     # the machine stops itself when the platform has been out of
+                              # touch this long and no job has run meanwhile; 0: no watchdog
 """
 
 from __future__ import annotations
@@ -49,6 +51,13 @@ class Host:
     shutdown_command: str = "shutdown"
     idle_minutes: float = 20.0
     max_hours: float = 8.0
+    watchdog_minutes: float = 60.0
+
+    @property
+    def platform_stops(self) -> bool:
+        """Whether stopping the machine is the platform's job (it is billed by the hour and
+        the user starts it by hand)."""
+        return self.billing == "hourly" and self.start == "manual"
 
     @property
     def marginal_usd_per_hour(self) -> float:
@@ -100,6 +109,8 @@ def _host(name: str, raw: dict[str, Any], rates: dict[str, float]) -> Host:
     start = raw.get("start", "manual")
     if float(raw.get("idle_minutes", 20.0)) < 0 or float(raw.get("max_hours", 8.0)) <= 0:
         raise ValueError("`idle_minutes` must be >= 0 and `max_hours` > 0")
+    if float(raw.get("watchdog_minutes", 60.0)) < 0:
+        raise ValueError("`watchdog_minutes` must be >= 0")
     if billing not in ("hourly", "prepaid"):
         raise ValueError("`billing` must be hourly or prepaid")
     if start not in ("manual", "always_on"):
@@ -108,4 +119,5 @@ def _host(name: str, raw: dict[str, Any], rates: dict[str, float]) -> Host:
                 str(raw.get("provider", "")), per_hour * rates[currency],
                 f"{per_hour:g} {currency}/h" if per_hour else "", billing, start,
                 str(raw.get("shutdown_command", "shutdown")),
-                float(raw.get("idle_minutes", 20.0)), float(raw.get("max_hours", 8.0)))
+                float(raw.get("idle_minutes", 20.0)), float(raw.get("max_hours", 8.0)),
+                float(raw.get("watchdog_minutes", 60.0)))

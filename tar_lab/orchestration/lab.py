@@ -229,6 +229,7 @@ class Lab:
     remote_transport: Callable[[Host], Transport] = Transport
     _workers: dict[str, threading.Thread] = field(default_factory=dict, init=False, repr=False)
     _recovered: bool = field(default=False, init=False, repr=False)
+    _remote_contact: datetime | None = field(default=None, init=False, repr=False)
     _findings: list[preflight.Finding] | None = field(default=None, init=False, repr=False)
 
     @property

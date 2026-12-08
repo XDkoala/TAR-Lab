@@ -7,6 +7,11 @@ with every member checked (regular files and directories under the asked path on
 absolute paths, ``..``, links or devices), so a remote machine cannot write outside the
 directory it was asked for.
 
+Every command run in the work directory touches ``.tarlab/contact``. A watchdog left on the
+machine (``start_watchdog``) reads it: when the platform has been out of touch and no job
+has run for the configured time, the machine stops itself, so a platform that died or lost
+its network does not leave a billed machine on. It never interrupts a running job.
+
 Long commands run as background jobs (``setsid nohup``) under ``.tarlab/jobs/<id>/`` in the
 remote work directory (``log``, ``exit``, ``pid``), so a dropped connection or a tool
 timeout does not kill a training run.
@@ -27,6 +32,31 @@ from pathlib import Path, PurePosixPath
 from .config import Host, RemoteError
 
 JOBS = ".tarlab/jobs"
+CONTACT, WATCHDOG = ".tarlab/contact", ".tarlab/watchdog"
+# Runs in the work directory. Quiet time counts from the later of the platform's last contact
+# and the last moment a job was running.
+_WATCHDOG = f"""\
+limit=$1; every=$2; shift 2
+touch {WATCHDOG}/active
+while sleep "$every"; do
+  [ -d {WATCHDOG} ] || exit 0
+  for d in {JOBS}/*/; do
+    [ -f "$d/exit" ] && continue
+    pid=$(cat "$d/pid" 2>/dev/null) || continue
+    if kill -0 "$pid" 2>/dev/null; then touch {WATCHDOG}/active; break; fi
+  done
+  now=$(date +%s)
+  a=$(stat -c %Y {CONTACT} 2>/dev/null || echo 0)
+  b=$(stat -c %Y {WATCHDOG}/active 2>/dev/null || echo 0)
+  last=$(( a > b ? a : b ))
+  if [ $(( now - last )) -ge "$limit" ]; then
+    echo "$(date -u +%FT%TZ) no contact and no job for $(( now - last )) s: stopping" \
+      >> {WATCHDOG}/log
+    "$@"
+    exit 0
+  fi
+done
+"""
 SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30",
                "-o", "ServerAliveCountMax=4")
 _JOB_ID = re.compile(r"j[0-9a-f]{8}")
@@ -64,7 +94,8 @@ class Transport:
         """Run ``script`` remotely (in the work directory unless ``cwd`` is false)."""
         if cwd:
             wd = shlex.quote(self.workdir)
-            script = f"mkdir -p {wd} && cd {wd} && {script}"
+            script = (f"mkdir -p {wd}/.tarlab && cd {wd} && touch {CONTACT} && "
+                      f"{script}")
         try:
             run = subprocess.run(self._argv(script), input=stdin, capture_output=True,
                                  timeout=timeout, check=False)
@@ -89,6 +120,28 @@ class Transport:
 
     def shutdown(self) -> Completed:
         return self.sh(self.host.shutdown_command, timeout=60, cwd=False)
+
+    def start_watchdog(self, quiet_seconds: float, every_seconds: float = 60) -> None:
+        """Leave a watchdog on the machine (replacing an earlier one): it runs the host's
+        shutdown command once there has been no contact from the platform and no running
+        job for ``quiet_seconds``."""
+        w = WATCHDOG
+        stop = shlex.quote(self.host.shutdown_command)
+        script = (f"mkdir -p {w} && "
+                  f"{{ pid=$(cat {w}/pid 2>/dev/null) && kill -TERM -- -$pid 2>/dev/null; "
+                  f"true; }} && cat > {w}/run.sh && "
+                  f"(setsid nohup sh {w}/run.sh {int(quiet_seconds)} {int(every_seconds)} "
+                  f"bash -lc {stop} > /dev/null 2>&1 < /dev/null & echo $! > {w}/pid) && "
+                  "echo started")
+        done = self.sh(script, timeout=60, stdin=_WATCHDOG.encode())
+        if not done.ok or "started" not in done.stdout:
+            raise RemoteError(f"could not start the watchdog: "
+                              f"{(done.stderr or done.stdout)[:300]}")
+
+    def contact(self) -> None:
+        """Tell the watchdog the platform is still there."""
+        if not self.sh("true", timeout=60).ok:
+            raise RemoteError(f"cannot reach {self.host.ssh}")
 
     # ---- commands and jobs ----------------------------------------------------------
 
