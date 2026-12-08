@@ -204,6 +204,14 @@ Debian 将 /usr/share/texmf/web2c/texmf.cnf 链接至 /usr/share/texlive/texmf-d
 - **是否采纳审查**：原来只有一字不差地回复“采纳审查意见”才算采纳，回复“采纳”“好的，按审查改”“adopt”都被记成不采纳，回复本身还被当作理由写进 `user.override`，最后出现在 AI 使用声明的“未采纳的 AI 审查意见”里。终端界面点选项不受影响，`tarlab reply` 和 `projects.answer` 的自由文本会出错。改为显式判断：以不采纳选项开头的算不采纳（必须写理由）；以采纳选项、“采纳”或“adopt”开头的算采纳；两者都不是就拒绝这次回复，提示用户选一个。
 - **剩余风险**：写作者把论文正文写成 `reports/` 下的 Markdown（如 `reports/paper_draft.md`）时判为调研阶段，不受“结论和主张”审批拦截。真正的论文（`paper/`、`.tex`、`.bib`）照样会被拦住；写作者在选题批准前本来就要写 `reports/topic_summary.md`，不能把它的 `reports/` 产物一律归为论文阶段。
 
+## FIX-015 导入时 Bearer 令牌漏遮，批量目录里的汇总文件读不到（2026-12-08）
+
+- **类别**：通用平台缺陷（`tarlab memory import`，0.2.1）。来源是对 0.2.1 的复审意见。
+- **Bearer 令牌**：通用的“名字: 值”规则先于 Bearer 规则执行，把 `Bearer` 这个词当成值遮掉，令牌本身原样留下：`Authorization: Bearer abcdef1234567890abcd` 变成 `Authorization: [masked] abcdef1234567890abcd`。32 位以上的令牌和 JWT 被别的规则遮住，8 到 31 位的不会；README 和脚本里的 curl 示例正是这种写法。改为先处理 `Authorization` 头里的 Bearer、Basic、token（值一律遮），再处理别处带数字的 Bearer/Basic/token 值；通用规则不再把这三个词当成值。顺带修了误遮：原来正文里的 “token embeddings” 会变成 “token [masked]”，现在不带数字的值保留（“Basic authentication” 同理）。
+- **汇总文件**：文件超过 8 个的目录整个当作批量输出，只读一个样本，“先读文档和汇总”的规则只用在其他目录。`results/` 下有 12 个 `run_XX.json` 和一个 `summary.json` 时只读了 `run_00.json`。改为批量目录里以 README 开头或文件名（不看目录名）含汇总词的文档和数据文件照常读，样本另选；这样的文件超过 2 个时（如每次运行都写的 `task_result_XX.json`）仍按批量输出处理。
+- **验证**：`tests/test_memory.py` 新增上述写法的遮蔽用例、不误遮的正文用例、批量目录里的汇总和 README、多个汇总名按批量处理；全部检查通过。
+- **剩余风险**：遮蔽只按常见写法匹配，不能保证遮住所有密钥；导入私人材料前用 `--dry-run` 看一遍发给模型的内容。
+
 ## 自动修复能力的建设顺序
 
 1. 先让错误可复现、可分类，并有明确的输入输出约定。

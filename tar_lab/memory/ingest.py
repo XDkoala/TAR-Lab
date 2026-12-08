@@ -54,10 +54,17 @@ _SECRET_WORD = (r"(?:(?<![A-Za-z])(?i:" + _WORDS + r")(?![a-z])"
 # (spaces allowed) or bare; `key=` keyword arguments; bearer and basic credentials; passwords
 # in URLs; well-known token prefixes; JWTs; private keys.
 _SECRETS = [
+    # First, so `Authorization: Bearer <token>` masks the token, not the word Bearer. Outside
+    # an Authorization header only a value with a digit counts, so prose ("token embeddings",
+    # "Basic authentication") is kept.
+    (re.compile(r"(?i)(\bauthorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+)"
+                r"[A-Za-z0-9._~+/=-]{8,}"), r"\1[masked]"),
+    (re.compile(r"(?i)\b(bearer|basic|token)\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{8,}"),
+     r"\1 [masked]"),
     (re.compile(r"((?<![\w-])[\"']?[\w.-]*?" + _SECRET_WORD + r"[\w.-]*[\"']?\s*[:=]\s*)"
-                r"(?:\"[^\"\n]{4,}\"|'[^'\n]{4,}'|(?!\[masked\])[^\s,;'\"})\]]{6,})"), r"\1[masked]"),
+                r"(?:\"[^\"\n]{4,}\"|'[^'\n]{4,}'"
+                r"|(?!\[masked\]|(?i:bearer|basic|token)\s)[^\s,;'\"})\]]{6,})"), r"\1[masked]"),
     (re.compile(r"(?i)(\bkey\s*=\s*)(?:\"[^\"\n]{6,}\"|'[^'\n]{6,}'|[^\s,;)'\"]{6,})"), r"\1[masked]"),
-    (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 [masked]"),
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@/]+@"), r"\1[masked]@"),
     (re.compile(r"\b(?:sk|pk|rk|ghp|gho|ghs|ghu|glpat|hf|xox[abprs])[-_][A-Za-z0-9_\-]{16,}"
                 r"|\bAIza[0-9A-Za-z_\-]{30,}|\bAKIA[0-9A-Z]{16}\b"
@@ -78,6 +85,9 @@ SMALL_DATA = 50_000  # bytes; larger data files are listed, not read
 # REPEATED directories (the same summary written by every run): the shallowest copy is read.
 BULK = 8
 REPEATED = 3
+# A bulk directory's README or summary files (by their own name) are read, while it has at
+# most this many; more such names are per-run output like the rest.
+BULK_SUMMARIES = 2
 SHALLOW = 3  # documents this deep or shallower are read before summaries and configs
 TREE_BULK = 12  # bulk directories listed in the tree
 TREE_LINES = 200
@@ -259,13 +269,20 @@ def _directory(root: Path, out: Material) -> None:
     def depth(p: Path) -> int:
         return len(p.relative_to(root).parts)
 
+    standouts: dict[Path, list[Path]] = {}
+    for p in files:
+        if p.parent in bulk and p.suffix.lower() in DATA_SUFFIXES | DOC_SUFFIXES and (
+                p.name.lower().startswith("readme")
+                or any(w in p.stem.lower() for w in SUMMARY_WORDS)):
+            standouts.setdefault(p.parent, []).append(p)
+    lifted = {p for ps in standouts.values() if len(ps) <= BULK_SUMMARIES for p in ps}
     places: dict[str, list[Path]] = {}
     for p in files:
-        if p.parent not in bulk:
+        if p.parent not in bulk or p in lifted:
             places.setdefault(p.name, []).append(p)
     repeated = {name: sorted(ps, key=lambda p: (depth(p), rel(p)))
                 for name, ps in places.items() if len({p.parent for p in ps}) >= REPEATED}
-    normal = sorted((p for p in files if p.parent not in bulk
+    normal = sorted((p for p in files if (p.parent not in bulk or p in lifted)
                      and (p.name not in repeated or repeated[p.name][0] == p)),
                     key=lambda p: (not p.name.lower().startswith("readme"), depth(p), rel(p)))
     docs = [p for p in normal if p.suffix.lower() in DOC_SUFFIXES
@@ -292,7 +309,7 @@ def _directory(root: Path, out: Material) -> None:
                 _file(p, rel(p), out, limit)
     samples: dict[tuple[str, ...], Path] = {}
     for d in sorted(bulk):
-        sample = next((p for p in sorted(d.iterdir()) if p.is_file()
+        sample = next((p for p in sorted(d.iterdir()) if p.is_file() and p not in lifted
                        and p.suffix.lower() in TEXT_SUFFIXES and p.stat().st_size <= SMALL_DATA),
                       None)
         kind = tuple(sorted({q.suffix.lower() for q in d.iterdir() if q.is_file()}))
