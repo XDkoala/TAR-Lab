@@ -189,6 +189,34 @@ def session(project: Path) -> Iterator[tuple[Tui, FakeLab, Any, io.StringIO]]:
     state.close()
 
 
+def test_history_writes_logical_lines_at_any_width(
+        session: tuple[Tui, FakeLab, Any, io.StringIO]) -> None:
+    tui, lab, _, out = session
+    paragraph = "复核 **配对任务** 和 `run.py` " + "中文内容 " * 9 + "结束"
+    plain = paragraph.replace("**", "").replace("`", "")
+    # Explicit paragraph breaks, list markers and code indentation belong to the transcript.
+    message = f"{paragraph}\n\n- {paragraph}\n\n> {paragraph}\n\n```py\n    x = 42\n```"
+    events = [lab.ledger.append("pi.message", None, {"text": message}),
+              lab.ledger.append("user.message", None, {"text": plain}),
+              lab.ledger.append("order.finished", "o5-1-engineer", {
+                  "result": {"status": "done", "summary": plain}})]
+    orders = lab.ledger.orders()
+    transcripts = []
+    for width in (120, 26, 120):
+        tui.console.width = width
+        out.seek(0)
+        out.truncate()
+        for event in events:
+            item = render.feed_item(event, orders)
+            assert item is not None
+            tui.emit(item)
+        transcripts.append(out.getvalue())
+    assert transcripts[0] == transcripts[1] == transcripts[2]
+    assert transcripts[0].count(plain) == 5
+    assert f"{plain}\n\n" in transcripts[0]
+    assert f" • {plain}" in transcripts[0] and "    x = 42" in transcripts[0]
+
+
 def _drive(tui: Tui, pipe: Any, *keys: str) -> None:
     def feed() -> None:
         for k in keys:

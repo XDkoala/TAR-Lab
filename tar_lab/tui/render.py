@@ -8,8 +8,6 @@ from typing import Any
 
 from prompt_toolkit.utils import get_cwidth
 from rich.console import Group, RenderableType
-from rich.markdown import Markdown
-from rich.padding import Padding
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -19,6 +17,7 @@ from tar_lab.core.ledger import Event, OrderState
 from tar_lab.i18n import Terms, tr
 
 from .activity import Step
+from .scrollback import ChatMarkdown
 from .state import MAIN_AGENT, AgentView, ProjectView
 
 Fragments = list[tuple[str, str]]
@@ -171,13 +170,8 @@ def toolbar(view: ProjectView | None, runner_alive: bool, width: int) -> Fragmen
 
 # ---- scrollback (Rich) -----------------------------------------------------------------
 
-def _sub(text: str, style: str = "grey62") -> Table:
-    """An indented ``⎿`` line whose wrapped lines stay under the text."""
-    t = Table.grid()
-    t.add_column(width=4, no_wrap=True)
-    t.add_column()
-    t.add_row(Text("  ⎿ ", style="grey50"), Text(text, style=style))
-    return t
+def _sub(text: str, style: str = "grey62") -> Text:
+    return Text.assemble(("  ⎿ ", "grey50"), (text, style))
 
 
 def question_panel(qid: str, payload: Mapping[str, Any]) -> Panel:
@@ -209,7 +203,7 @@ def feed_item(e: Event, orders: Mapping[str, OrderState]) -> RenderableType | No
         return t + stamp
     if e.kind == "pi.message":
         return Group(Text(tr("● 主 Agent", "● Main agent"), style="bold cyan") + stamp,
-                     Padding(Markdown(str(p.get("text", "")), hyperlinks=False), (0, 0, 0, 2)))
+                     ChatMarkdown(str(p.get("text", ""))))
     if e.kind == "user.question":
         return question_panel(str(p["qid"]), p)
     if e.kind == "user.reply":
@@ -250,7 +244,7 @@ def feed_item(e: Event, orders: Mapping[str, OrderState]) -> RenderableType | No
         return Text(tr("● 项目已恢复", "● Project resumed"), style="bold green") + stamp
     if e.kind == "project.finished":
         return Group(Text(tr("● 项目完成", "● Project finished"), style="bold green") + stamp,
-                     Padding(Markdown(str(p.get("summary", "")), hyperlinks=False), (0, 0, 0, 2)))
+                     ChatMarkdown(str(p.get("summary", ""))))
     if e.kind == "undermind.degraded":
         reason = DEGRADED.get(str(p.get("reason")), str(p.get("reason")))
         return Group(Text(tr(f"● Undermind {reason}，已改用 OpenAlex / Semantic Scholar / arXiv",

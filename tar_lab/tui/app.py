@@ -27,7 +27,7 @@ from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.shortcuts import choice, prompt
 from prompt_toolkit.styles import Style
-from rich.console import Console, RenderableType
+from rich.console import Console, Group, RenderableType
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.table import Table
@@ -210,7 +210,7 @@ class Tui:
     def emit(self, *items: RenderableType) -> None:
         with self._print_lock:
             for item in items:
-                self.console.print(item)
+                self.console.print(item, soft_wrap=isinstance(item, (Text, Group)))
 
     def say_flash(self, text: str, seconds: float = 4.0) -> None:
         self.flash, self._flash_until = text, time.monotonic() + seconds
