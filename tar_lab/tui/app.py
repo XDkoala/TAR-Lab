@@ -1,8 +1,7 @@
 """The interactive session: scrollback feed, live sub-agent panel, input line, status bar.
 
-Like Claude Code, finished items (messages, order results, questions) are printed into the
-terminal's own scrollback; only the live area at the bottom is redrawn. The interface never
-runs the project itself: it reads the ledger and writes user events, so it can be closed and
+The interactive screen lays out the transcript, live work orders and editor separately.
+The interface never runs the project itself: it reads the ledger and writes user events, so it can be closed and
 reopened at any time while ``tarlab run`` keeps working in the background.
 """
 
@@ -24,6 +23,9 @@ from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.history import FileHistory, History, InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+from prompt_toolkit.layout import HSplit, Window
+from prompt_toolkit.layout.controls import FormattedTextControl
+from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.shortcuts import choice, prompt
 from prompt_toolkit.styles import Style
@@ -40,6 +42,7 @@ from . import render
 from .keyboard import CTRL_ENTER, SHIFT_ENTER, chat_keyboard
 from .state import ProjectState, ProjectView
 from .system import GpuInfo, gpu_info, runner_pids, start_background
+from .transcript import Transcript
 
 STYLE = Style.from_dict({
     "accent": "ansicyan", "role": "bold", "dim": "#8a8a8a", "ok": "ansigreen",
@@ -131,8 +134,9 @@ class Tui:
         self._gpu_at = 0.0
         self._runner_alive = False
         self._last_interrupt = 0.0
+        self._transcript: Transcript | None = None
         self.session: PromptSession[Any] = PromptSession(
-            message=self._message, bottom_toolbar=self._toolbar, style=STYLE,
+            message=self._inline_prompt, bottom_toolbar=self._toolbar, style=STYLE,
             completer=TuiCompleter(self), complete_while_typing=True,
             history=self.history or InMemoryHistory(), key_bindings=self._bindings(),
             refresh_interval=0.5, erase_when_done=True, reserve_space_for_menu=0)
@@ -209,6 +213,9 @@ class Tui:
 
     def emit(self, *items: RenderableType) -> None:
         with self._print_lock:
+            if self._transcript is not None:
+                self._transcript.items.extend(items)
+                return
             for item in items:
                 self.console.print(item, soft_wrap=isinstance(item, (Text, Group)))
 
@@ -226,6 +233,9 @@ class Tui:
             self.flash = ""
         return FormattedText(render.panel(self.view, self.tick, self._width(), self.verbose,
                                           self.flash))
+
+    def _inline_prompt(self) -> FormattedText:
+        return FormattedText([*self._message(), ("class:accent bold", "\n› ")])
 
     def _toolbar(self) -> FormattedText:
         return FormattedText(render.toolbar(self.view, self._runner_alive, self._width()))
@@ -248,6 +258,13 @@ class Tui:
             else:
                 self.say_flash(tr("先输入消息，再按 Esc 紧急发送（立刻叫醒主 Agent）",
                                    "Type a message first; Esc sends it urgently"))
+
+        @kb.add("pageup", filter=Condition(lambda: self._transcript is not None))
+        @kb.add("pagedown", filter=Condition(lambda: self._transcript is not None))
+        def _scroll_history(event: KeyPressEvent) -> None:
+            assert self._transcript is not None
+            rows = max(1, self._transcript.page_height - 1)
+            self._transcript.scroll(rows if event.key_sequence[-1].key == "pageup" else -rows)
 
         @kb.add("c-a")
         def _approve(event: KeyPressEvent) -> None:
@@ -319,6 +336,20 @@ class Tui:
             self._thread.join()
 
     def run(self, patch: bool = True) -> int:
+        if patch:
+            self._transcript = Transcript()
+            app = self.session.app
+            app.full_screen = app.renderer.full_screen = True
+            self.session.message = FormattedText([("class:accent bold", "› ")])
+            self.session.mouse_support = True
+            layout = self.session.layout
+            layout.container = HSplit([
+                Window(self._transcript, height=lambda: Dimension(preferred=app.output.get_size().rows)),
+                Window(FormattedTextControl(self._message), wrap_lines=False,
+                       dont_extend_height=True,
+                       height=lambda: Dimension(max=max(1, app.output.get_size().rows // 2))),
+                layout.container,
+            ])
         self.start()
         try:
             if patch:
@@ -328,6 +359,10 @@ class Tui:
                 self._loop()
         finally:
             self.close()
+            if self._transcript is not None:
+                items = self._transcript.items
+                self._transcript = None
+                self.emit(*items)
         alive = bool(self.runners(self.root))
         self.console.print(Text(tr("已退出界面。", "Left the interface. ") + (
             tr("项目在后台继续运行，随时用 tarlab 重新打开。",
@@ -421,6 +456,7 @@ class Tui:
                 ("Ctrl+Enter / /note", tr("留言，等主 Agent 下次决策时处理",
                                           "leave a note for the next decision")),
                 ("Shift+Enter / Ctrl+J", tr("在输入框内换行", "insert a newline")),
+                ("PgUp / PgDn", tr("翻阅聊天记录", "scroll chat history")),
                 ("Ctrl+A", tr("回答待审批的问题", "answer a pending question")),
                 ("Ctrl+O", tr("展开/收起子 Agent 最近步骤", "show/hide sub-agents' recent steps")),
                 (tr("@路径", "@path"), tr("引用工作区里的文件", "refer to a workspace file")),
@@ -593,4 +629,7 @@ class Tui:
         self.emit(render._sub(tr("界面语言：中文", "Interface language: English")))
 
     def cmd_clear(self, _: str) -> None:
-        self.console.clear()
+        if self._transcript is not None:
+            self._transcript.clear()
+        else:
+            self.console.clear()

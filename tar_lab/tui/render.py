@@ -130,7 +130,7 @@ def panel(view: ProjectView | None, tick: int, width: int, verbose: bool,
                                          f" ✉ {view.unread} unread message(s) for the main agent\n")))
     if flash:
         out.append(("class:warn", f" {flash}\n"))
-    out += [("class:rule", "─" * width + "\n"), ("class:accent bold", "› ")]
+    out.append(("class:rule", "─" * max(0, width)))
     return out
 
 

@@ -1,8 +1,12 @@
 import io
 import json
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -139,7 +143,7 @@ def test_panel_and_toolbar_render(project: Path) -> None:
     view = state.snapshot()
     text = "".join(t for _, t in render.panel(view, 0, 80, verbose=True))
     assert "工程师 · o5-1-engineer" in text and "python code/run.py" in text
-    assert "1 条消息" in text and text.endswith("› ")
+    assert "1 条消息" in text
     bar = "".join(t for _, t in render.toolbar(view, runner_alive=False, width=80))
     assert "等待你审批" in bar and "/run" in bar and "$20" in bar
     state.close()
@@ -226,6 +230,85 @@ def _drive(tui: Tui, pipe: Any, *keys: str) -> None:
     t.start()
     tui.run(patch=False)
     t.join(5)
+
+
+def test_transcript_scroll_and_resize() -> None:
+    from rich.text import Text
+
+    from tar_lab.tui.transcript import Transcript
+
+    history = Transcript()
+    history.items.extend(Text(f"消息 {i}") for i in range(8))
+
+    def visible(width: int = 24) -> list[str]:
+        content = history.create_content(width, 3)
+        return ["".join(text for _, text, *_ in content.get_line(i))
+                for i in range(content.line_count)]
+
+    assert visible() == ["消息 5", "消息 6", "消息 7"]
+    history.scroll(2)
+    history.items.append(Text("后来收到的消息"))
+    assert visible() == ["消息 3", "消息 4", "消息 5"]
+    history.scroll(-2)
+    assert visible()[-1] == "后来收到的消息"
+    assert visible(6)[-1] != "后来收到的消息"
+    assert visible()[-1] == "后来收到的消息"
+    history.clear()
+    assert visible() == [""]
+    history.scroll(3)
+    assert visible() == [""]
+    history.items.append(Text("第一条消息"))
+    assert visible() == ["第一条消息"]
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a tmux pseudo-terminal")
+def test_resizing_a_running_order_does_not_leave_live_rows(project: Path) -> None:
+    # Exercise terminal reflow and SIGWINCH while an actual prompt is being redrawn.
+    command = (
+        "from pathlib import Path; from rich.console import Console; "
+        "from tar_lab.tui.app import Tui; from tar_lab.tui.state import ProjectState; "
+        "import sys; state = ProjectState(Path(sys.argv[1]), {}, 'test'); "
+        "Tui(state, lambda: None, Console(), gpu=lambda: None, runners=lambda _: []).run()"
+    )
+    with tempfile.TemporaryDirectory(prefix="tar-tui-") as d:
+        def tmux(*args: str) -> str:
+            return subprocess.check_output(["tmux", "-S", f"{d}/tmux", "-f", "/dev/null", *args],
+                                           text=True, timeout=5)
+
+        def wait_for(check: Callable[[str], bool]) -> str:
+            deadline = time.monotonic() + 8
+            while True:
+                screen = tmux("capture-pane", "-p", "-S", "-", "-t", "chat")
+                if check(screen):
+                    return screen
+                assert time.monotonic() < deadline, screen
+                time.sleep(.05)
+
+        tmux("new-session", "-d", "-s", "chat", "-x", "132", "-y", "42", "env",
+             "TERM=xterm-256color", f"XDG_STATE_HOME={d}", sys.executable, "-c", command,
+             str(project))
+        try:
+            wait_for(lambda screen: "o5-1-engineer" in screen and
+                     "python code/run.py" in screen)
+            tmux("send-keys", "-t", "chat", "-l", "draftABC")
+            ledger = Ledger(project / "ledger.sqlite")
+            message = "窄屏时收到这段话，拉宽后应当重新排版。" * 2
+            for width in (*range(132, 28, -3), *range(30, 133, 3)):
+                tmux("resize-window", "-t", "chat", "-x", str(width), "-y", "42")
+                if width == 30 and not any(e.kind == "pi.message" for e in ledger.events()):
+                    ledger.append("pi.message", None, {"text": message})
+                    wait_for(lambda text: "窄屏时收到" in text)
+                time.sleep(.02)
+            screen = wait_for(lambda text: "draftABC" in text and message in text)
+            assert screen.count("python code/run.py") == 1
+            ledger.append("order.finished", "o5-1-engineer",
+                          {"result": WorkResult("done", "resize-test-done").to_dict()})
+            ledger.close()
+            screen = wait_for(lambda text: "resize-test-done" in text)
+            assert "python code/run.py" not in screen
+            assert screen.count("draftABC") == 1
+        finally:
+            tmux("kill-server")
 
 
 def test_chat_urgent_and_commands(session: tuple[Tui, FakeLab, Any, io.StringIO]) -> None:
