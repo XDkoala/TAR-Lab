@@ -19,7 +19,7 @@ import anyio
 
 from .agents.main_agent import Question
 from .core.charter import Charter
-from .core.ledger import OrderState
+from .core.ledger import OrderState, messages_read_through
 from .core.workorder import Limits, WorkOrder
 from .integrations.ai_scientist import load_run
 from .integrations.undermind import (
@@ -206,7 +206,7 @@ def _print_mode(argv: Sequence[str]) -> int:
     running = bool(runner_pids(lab.kernel.project.root))
     deadline = time.monotonic() + args.wait
     while running and args.wait > 0 and time.monotonic() < deadline:
-        later = [e for e in lab._events("pi.decision") if e.seq > sent.seq]
+        later = [e for e in lab._events("pi.decision") if messages_read_through(e) >= sent.seq]
         if later:
             decision_seq = later[0].seq
             reply = later[0].payload["decision"].get("message_to_user", "")

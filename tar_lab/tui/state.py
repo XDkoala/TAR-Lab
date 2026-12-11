@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from tar_lab.core.charter import Charter
-from tar_lab.core.ledger import Event, Ledger, OrderState
+from tar_lab.core.ledger import Event, Ledger, OrderState, messages_read_through
 from tar_lab.core.pricing import order_cost, project_spend
 from tar_lab.core.workorder import Usage
 from tar_lab.orchestration.kernel import Project
@@ -133,7 +133,7 @@ class ProjectState:
                    if charters else None)
         orders = self.ledger.orders()
         decisions = by_kind.get("pi.decision", [])
-        last_decision = decisions[-1].seq if decisions else 0
+        read_through = messages_read_through(decisions[-1]) if decisions else 0
 
         spent = project_spend(events, orders, self.model_of, self.main_model).usd
 
@@ -185,7 +185,7 @@ class ProjectState:
             deep_max=charter.max_deep_searches if charter else 0,
             questions=questions,
             agents=agents,
-            unread=sum(1 for e in by_kind.get("user.message", []) if e.seq > last_decision),
+            unread=sum(1 for e in by_kind.get("user.message", []) if e.seq > read_through),
             orders=orders,
             gpu=gpu,
             undermind_calls=len(um),

@@ -35,6 +35,11 @@ class Event:
     payload: dict[str, Any]
 
 
+def messages_read_through(decision: Event) -> int:
+    """Last user message included in the decision prompt (older ledgers used its seq)."""
+    return int(decision.payload.get("messages_read_through", decision.seq))
+
+
 @dataclass
 class OrderState:
     order: WorkOrder

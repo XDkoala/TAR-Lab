@@ -291,6 +291,25 @@ def test_message_waits_for_running_order_by_default(tmp_path: Path) -> None:
     assert "Message from the main agent: Tiny world model" in sent
 
 
+def test_message_arriving_during_decision_is_read_on_next_wake(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = FakeModel([decision(finish=True), decision(message="noted")])
+    lab, _ = make_lab(tmp_path, model)
+    ask = model.ask
+
+    def with_message(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], Usage]:
+        lab.say("new direction", now=True)
+        return ask(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(model, "ask", with_message)
+        lab.step()
+    assert "new direction" not in model.prompts[-1]
+    assert lab.step() == "working"
+    assert "NEW (urgent) new direction" in model.prompts[-1]
+    assert not lab._urgent_message()
+
+
 def test_urgent_message_wakes_agent_which_cancels_running_order(tmp_path: Path) -> None:
     ex = BlockingExecutor()
     model = FakeModel([decision([order("engineer")]),

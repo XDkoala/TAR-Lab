@@ -117,12 +117,14 @@ tarlab projects/<项目>      # 直接打开某个项目
 
 | 按键 | 作用 |
 |---|---|
-| Enter | 发给主 Agent（当前工单完成后读到） |
-| Esc，或消息末尾加 `!` | 紧急发送，立刻叫醒主 Agent |
+| Enter | 立即发送并唤醒主 Agent，工单运行中也可发送 |
+| Ctrl+Enter | 留言，主 Agent 下次决策时读取 |
+| Shift+Enter | 在光标处换行，继续编辑 |
 | Ctrl+A | 回答待审批的问题（方向键选择） |
 | Ctrl+O | 展开/收起子 Agent 的最近步骤 |
-| Ctrl+J，或 `\` + Enter | 换行 |
 | `/` 和 `@` | 补全命令、工单号、报告和工作区文件 |
+
+有些终端会把这三种按键都发成普通 Enter。在这些终端里，用 `/note 消息` 留言，用 Ctrl+J 换行。
 
 界面语言：`tarlab --lang en` 或环境变量 `TARLAB_LANG=en`；不指定时跟随项目的对话语言。界面里也可以用 `/lang en`、`/lang zh` 切换。
 

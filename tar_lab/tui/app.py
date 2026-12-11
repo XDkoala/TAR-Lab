@@ -37,6 +37,7 @@ from tar_lab.i18n import Terms, language, set_language, tr
 from tar_lab.orchestration.lab import OVERRIDE, OVERRIDE_EN, OWN, OWN_EN, Lab
 
 from . import render
+from .keyboard import CTRL_ENTER, SHIFT_ENTER, chat_keyboard
 from .state import ProjectState, ProjectView
 from .system import GpuInfo, gpu_info, runner_pids, start_background
 
@@ -53,6 +54,7 @@ COMMANDS = Terms({
     "/agent": ("某个子 Agent 的详情：/agent <工单号>", "one sub-agent in detail: /agent <order>"),
     "/approve": ("回答待审批的问题（Ctrl+A）", "answer a pending question (Ctrl+A)"),
     "/inbox": ("列出待你回答的问题", "list questions waiting for you"),
+    "/note": ("给主 Agent 留言：/note <消息>", "leave a note: /note <text>"),
     "/now": ("紧急留言，立刻叫醒主 Agent：/now <消息>",
              "urgent message, wakes the main agent: /now <text>"),
     "/cost": ("花费明细（按 API 标价估算）", "spend by role (API list-price estimate)"),
@@ -259,15 +261,17 @@ class Tui:
         def _newline(event: KeyPressEvent) -> None:
             event.current_buffer.insert_text("\n")
 
-        @kb.add("enter")
+        @kb.add("enter", eager=True)
         def _enter(event: KeyPressEvent) -> None:
             b = event.current_buffer
-            if b.complete_state and b.complete_state.current_completion:
-                b.apply_completion(b.complete_state.current_completion)
-                return
-            if b.document.text_before_cursor.endswith("\\"):
-                b.delete_before_cursor()
+            key = event.key_sequence[-1].data
+            if key in SHIFT_ENTER:
                 b.insert_text("\n")
+                return
+            if key in CTRL_ENTER:
+                if b.text.strip():
+                    b.append_to_history()
+                    event.app.exit(result=("note", b.text.strip()))
                 return
             b.validate_and_handle()
 
@@ -281,10 +285,15 @@ class Tui:
         t.append("TAR-Lab", style="bold cyan")
         t.append(f"  {view.title if view else self.root.name}\n", style="bold")
         t.append(f"{self.root}\n", style="grey62")
-        t.append(tr("直接输入和主 Agent 对话 · / 命令 · @ 引用文件 · Esc 紧急发送 · "
-                    "Ctrl+A 审批 · Ctrl+O 展开子 Agent · Ctrl+J 换行",
-                    "Type to talk to the main agent · / commands · @ files · Esc urgent · "
-                    "Ctrl+A approve · Ctrl+O sub-agents · Ctrl+J newline"), style="grey62")
+        t.append(tr("Enter 立即发送 · Ctrl+Enter 留言 · Shift+Enter 换行 · "
+                    "/ 命令 · @ 文件 · Ctrl+A 审批 · Ctrl+O 子 Agent",
+                    "Enter send now · Ctrl+Enter leave a note · Shift+Enter newline · "
+                    "/ commands · @ files · Ctrl+A approve · Ctrl+O sub-agents"), style="grey62")
+        vte = os.environ.get("VTE_VERSION", "")
+        if vte.isdecimal() and int(vte) < 7700:
+            t.append(tr("\n此终端会把组合回车当作 Enter。用 /note 消息 留言，用 Ctrl+J 换行。",
+                        "\nThis terminal sends plain Enter for modified Enter. "
+                        "Use /note to leave a note and Ctrl+J for a newline."), style="yellow")
         return Panel(t, border_style="cyan", expand=False)
 
     def start(self) -> None:
@@ -329,7 +338,8 @@ class Tui:
     def _loop(self) -> None:
         while True:
             try:
-                result = self.session.prompt()
+                with chat_keyboard(self.session.output):
+                    result = self.session.prompt()
             except KeyboardInterrupt:
                 if time.monotonic() - self._last_interrupt < 2.0:
                     return
@@ -341,8 +351,8 @@ class Tui:
                 return
             if isinstance(result, tuple):
                 kind, text = result
-                if kind == "urgent":
-                    self.send(text, now=True)
+                if kind in ("urgent", "note"):
+                    self.send(text, now=kind == "urgent")
                     continue
                 result = text
             if not self.handle(str(result)):
@@ -356,8 +366,7 @@ class Tui:
         if not text:
             return True
         if not text.startswith("/"):
-            urgent = text.endswith("!") and not text.endswith("\\!")
-            self.send(text[:-1].rstrip() if urgent else text, now=urgent)
+            self.send(text, now=True)
             return True
         cmd, _, arg = text.partition(" ")
         arg = arg.strip()
@@ -388,11 +397,10 @@ class Tui:
                       "Sent urgently; the main agent is being woken and decides whether to "
                       "stop the running orders.")
         elif busy:
-            note = tr("已发送，主 Agent 会在当前工单完成后读到。急的话用 Esc 或在末尾加 ! 紧急发送。",
-                      "Sent; the main agent reads it when an order ends. For urgent ones use "
-                      "Esc or end with !.")
+            note = tr("已留言，主 Agent 会在下一次决策时读到。",
+                      "Note queued for the main agent's next decision.")
         else:
-            note = tr("已发送，主 Agent 马上会读到。", "Sent; the main agent reads it now.")
+            note = tr("已留言。", "Note queued.")
         self.emit(render._sub(note))
 
     def _choose(self, message: str, options: list[tuple[str, str]],
@@ -409,13 +417,12 @@ class Tui:
         for name, meta in COMMANDS.items():
             t.add_row(name, meta)
         for key, meta in (
-                ("Enter", tr("发送（主 Agent 在当前工单完成后读到）",
-                             "send (read when the current order ends)")),
-                (tr("Esc / 末尾加 !", "Esc / end with !"),
-                 tr("紧急发送，立刻叫醒主 Agent", "send urgently, wakes the main agent")),
+                ("Enter / Esc", tr("立即发送，唤醒主 Agent", "send now and wake the main agent")),
+                ("Ctrl+Enter / /note", tr("留言，等主 Agent 下次决策时处理",
+                                          "leave a note for the next decision")),
+                ("Shift+Enter / Ctrl+J", tr("在输入框内换行", "insert a newline")),
                 ("Ctrl+A", tr("回答待审批的问题", "answer a pending question")),
                 ("Ctrl+O", tr("展开/收起子 Agent 最近步骤", "show/hide sub-agents' recent steps")),
-                (tr("Ctrl+J 或 \\ + Enter", "Ctrl+J or \\ + Enter"), tr("换行", "new line")),
                 (tr("@路径", "@path"), tr("引用工作区里的文件", "refer to a workspace file")),
                 ("↑ / ↓", tr("历史输入", "input history")),
                 (tr("Ctrl+C 两次 / Ctrl+D", "Ctrl+C twice / Ctrl+D"), tr("退出界面", "leave"))):
@@ -499,6 +506,9 @@ class Tui:
             self.lab.reply(qid, picked, own=own)
         except ValueError as exc:
             self.emit(render._sub(str(exc), "yellow"))
+
+    def cmd_note(self, arg: str) -> None:
+        self.send(arg, now=False)
 
     def cmd_now(self, arg: str) -> None:
         self.send(arg, now=True)

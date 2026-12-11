@@ -39,7 +39,7 @@ from tar_lab.core.charter import (
     with_required_points,
 )
 from tar_lab.core.families import family
-from tar_lab.core.ledger import Event, Ledger
+from tar_lab.core.ledger import Event, Ledger, messages_read_through
 from tar_lab.core.pricing import Spend, project_spend
 from tar_lab.core.workorder import Limits, Usage, WorkOrder
 from tar_lab.i18n import pick
@@ -632,7 +632,7 @@ class Lab:
         self._record_venue(charter)
         exhausted = self._budget(charter)
         agent_down = _executor_of(self._main()) in self.kernel.unavailable()
-        if busy and not agent_down and (self._urgent_message() or self._settled()):
+        if not agent_down and (self._urgent_message() or (busy and self._settled())):
             return self._decide(charter)
         if self._pause_requested():
             return "busy" if busy else self._suspend("Paused by the user.")
@@ -976,8 +976,12 @@ class Lab:
         return any(st.status in ("pending", "interrupted")
                    for st in self.ledger.orders().values())
 
+    def _messages_read_through(self) -> int:
+        decisions = self._events("pi.decision")
+        return messages_read_through(decisions[-1]) if decisions else 0
+
     def _urgent_message(self) -> bool:
-        since = self._last_seq("pi.decision")
+        since = self._messages_read_through()
         return any(e.seq > since and e.payload.get("now") for e in self._events("user.message"))
 
     def _pause_requested(self) -> bool:
@@ -986,6 +990,8 @@ class Lab:
 
     def _needs_decision(self) -> bool:
         since = self._last_seq("pi.decision")
+        if self._last_seq("user.message") > self._messages_read_through():
+            return True
         quiet = self._rejections_exhausted()
         return any(e.seq > since and not _confirms_finish(e)
                    and not (quiet and e.kind == "lab.order_rejected")
@@ -1085,11 +1091,14 @@ class Lab:
     def _decide(self, charter: Charter) -> LabStatus:
         n = len(self._events("pi.decision")) + 1
         log_dir = self.kernel.project.root / "pi" / f"decision-{n:03d}"
-        context = self.context(charter)
+        messages = self._events("user.message")
+        read_through = messages[-1].seq if messages else 0
+        context = self.context(charter, messages=messages)
         route, reason = self._route()
         if route == "dispatcher" and (early := self._dispatch(context, log_dir, reason)):
             decision, usage, agent = early
-            return self._record_decision(decision, usage, agent, charter, "dispatcher", reason)
+            return self._record_decision(decision, usage, agent, charter, "dispatcher",
+                                         reason, read_through)
         agent = self._main()
         try:
             decision, usage = agent.decide(context, log_dir)
@@ -1104,13 +1113,14 @@ class Lab:
                 return self._suspend(f"The main agent failed {MAX_DECISION_ERRORS} times: {exc}")
             self._notify("Main agent error (will retry)", str(exc)[:2000])
             return "error"
-        return self._record_decision(decision, usage, agent, charter, "main", reason)
+        return self._record_decision(decision, usage, agent, charter, "main", reason, read_through)
 
     def _record_decision(self, decision: Decision, usage: Usage, agent: MainAgent,
-                         charter: Charter, by: str, reason: str) -> LabStatus:
+                         charter: Charter, by: str, reason: str, read_through: int) -> LabStatus:
         ev = self.ledger.append("pi.decision", None,
                                 {"decision": decision.to_dict(), "usage": asdict(usage),
-                                 "model": _model_of(agent), "agent": by, "route": reason})
+                                 "model": _model_of(agent), "agent": by, "route": reason,
+                                 "messages_read_through": read_through})
         self._apply(ev, charter)
         return self.status() or "working"
 
@@ -1123,6 +1133,8 @@ class Lab:
         since = self._last_seq("pi.decision")
         if since == 0:
             return "main", "first plan"
+        if self._last_seq("user.message") > self._messages_read_through():
+            return "main", "user.message"
         orders = self.ledger.orders()
         triggers = [e for e in self.ledger.events() if e.seq > since and (
             e.kind in WAKE or e.kind in ("lab.error", "lab.order_rejected"))]
@@ -1173,6 +1185,8 @@ class Lab:
             self._apply_once(ev.seq, decision, charter)
             charter = self.charter() or charter
         if decision.finish:
+            if self._last_seq("user.message") > messages_read_through(ev):
+                return  # let the main agent read the last message before closing the project
             if self._finish_confirmed(ev.seq, decision, charter) \
                     and not self._events("project.finished"):
                 self.ledger.append("project.finished", None, {"summary": decision.final_summary})
@@ -1779,7 +1793,7 @@ class Lab:
             if confirm:
                 self._propose_charter(seq, charter, confirm)
 
-    def context(self, charter: Charter) -> str:
+    def context(self, charter: Charter, *, messages: list[Event] | None = None) -> str:
         elapsed = self._elapsed_hours()
         since = self._last_seq("pi.decision")
         lines = [
@@ -1814,8 +1828,9 @@ class Lab:
             text = e.payload.get("asked", e.payload["text"])
             lines.append(f"- {e.payload['qid']} [{e.payload['kind']}] {text[:300]} -> {answer}")
         lines.append("## Messages from the user")
-        msgs = self._events("user.message")
-        lines += [f"- [{e.ts:%Y-%m-%d %H:%M} UTC]{' NEW' if e.seq > since else ''}"
+        msgs = self._events("user.message") if messages is None else messages
+        read_through = self._messages_read_through()
+        lines += [f"- [{e.ts:%Y-%m-%d %H:%M} UTC]{' NEW' if e.seq > read_through else ''}"
                   f"{' (urgent)' if e.payload.get('now') else ''} {e.payload['text'][:1500]}"
                   for e in msgs] or ["- (none)"]
         replies_out = self._events("pi.message")

@@ -127,11 +127,8 @@ def panel(view: ProjectView | None, tick: int, width: int, verbose: bool,
         for a in view.agents:
             out += agent_lines(a, tick, width, verbose)
         if view.unread and not any(a.id == MAIN_AGENT for a in view.agents):
-            busy = any(a.status == "running" for a in view.agents)
-            later = tr("（当前工单完成后读取）", " (read when the current order ends)")
-            out.append(("class:warn", tr(f" ✉ {view.unread} 条留言待主 Agent 处理",
-                                         f" ✉ {view.unread} message(s) for the main agent")
-                        + (later if busy else "") + "\n"))
+            out.append(("class:warn", tr(f" ✉ {view.unread} 条消息待主 Agent 读取\n",
+                                         f" ✉ {view.unread} unread message(s) for the main agent\n")))
     if flash:
         out.append(("class:warn", f" {flash}\n"))
     out += [("class:rule", "─" * width + "\n"), ("class:accent bold", "› ")]

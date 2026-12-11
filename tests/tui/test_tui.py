@@ -139,7 +139,7 @@ def test_panel_and_toolbar_render(project: Path) -> None:
     view = state.snapshot()
     text = "".join(t for _, t in render.panel(view, 0, 80, verbose=True))
     assert "工程师 · o5-1-engineer" in text and "python code/run.py" in text
-    assert "1 条留言" in text and text.endswith("› ")
+    assert "1 条消息" in text and text.endswith("› ")
     bar = "".join(t for _, t in render.toolbar(view, runner_alive=False, width=80))
     assert "等待你审批" in bar and "/run" in bar and "$20" in bar
     state.close()
@@ -204,12 +204,24 @@ def test_chat_urgent_and_commands(session: tuple[Tui, FakeLab, Any, io.StringIO]
     tui, lab, pipe, out = session
     _drive(tui, pipe, "换成 MiniGrid\r", "马上停下!\r", "先看日志", "\x1b", "/pause\r",
            "/nope\r", "/quit\r")
-    assert lab.calls == [("say", ("换成 MiniGrid", False)), ("say", ("马上停下", True)),
+    assert lab.calls == [("say", ("换成 MiniGrid", True)), ("say", ("马上停下!", True)),
                          ("say", ("先看日志", True)), ("pause", None)]
     text = out.getvalue()
     assert "TAR-Lab" in text and "需要你审批 · q9-1" in text  # header and history
     assert "› 先看日志  [紧急]" in text  # echoed from the ledger, not from the input line
     assert "未知命令 /nope" in text
+
+
+@pytest.mark.parametrize(("shift", "ctrl"), [
+    ("\x1b[13;2u", "\x1b[13;5u"), ("\x1b[27;2;13~", "\x1b[27;5;13~"),
+])
+def test_modified_enter_in_chat(session: tuple[Tui, FakeLab, Any, io.StringIO],
+                                shift: str, ctrl: str) -> None:
+    tui, lab, pipe, _ = session
+    _drive(tui, pipe, "甲乙", "\x1b[D", shift, "中", ctrl, ctrl,
+           "直接!\r", "/note 稍后!\r", "/quit\r")
+    assert lab.calls == [("say", ("甲\n中乙", False)), ("say", ("直接!", True)),
+                         ("say", ("稍后!", False))]
 
 
 def test_ctrl_a_answers_the_open_approval(session: tuple[Tui, FakeLab, Any, io.StringIO]
