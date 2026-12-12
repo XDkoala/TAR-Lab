@@ -60,3 +60,27 @@ def test_patch_cannot_target_other_project_files(tmp_path: Path) -> None:
     (ws / "fix.patch").write_text("--- /dev/null\n+++ b/remote.toml\n@@ -0,0 +1 @@\n+data\n")
     with pytest.raises(ValueError, match="Python source path"):
         patches.prepare(tmp_path, "fix.patch", tmp_path)
+
+
+@pytest.mark.parametrize("wrong_reference", [False, True])
+def test_dispatch_reviewed_binding_to_prior_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                   wrong_reference: bool) -> None:
+    lab, _ = make_lab(tmp_path, FakeModel([]))
+    ledger = lab.ledger
+    root = tmp_path / "install"
+    root.mkdir()
+    monkeypatch.setattr(patches, "INSTALL", root)
+    project = lab.kernel.project
+    (project.workspace / "legacy.patch").write_text(
+        "--- /dev/null\n+++ b/tests/feature.py\n@@ -0,0 +1 @@\n+enabled = True\n")
+    receipt = patches.prepare(project.root, "legacy.patch")
+    q = ledger.append("user.question", None, {"qid": "legacy", "kind": "approval"})
+    answer = ledger.append("user.reply", None, {"qid": "legacy", "answer": "yes", "auto": False})
+    ledger.append("maintenance.bound", None, {
+        "qid": "legacy", "purpose": "platform_patch", "approved_answer": "yes",
+        "question_seq": q.seq, "reply_seq": answer.seq + int(wrong_reference), "patch": receipt})
+    patches.handle_replies(ledger)
+    patches.handle_replies(ledger)
+    assert (root / "tests/feature.py").exists() is not wrong_reference
+    assert len(lab._events("maintenance.verified")) == int(not wrong_reference)
+    assert len(lab._events("maintenance.failed")) == int(wrong_reference)

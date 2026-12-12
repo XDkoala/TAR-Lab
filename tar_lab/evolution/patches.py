@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from tar_lab.core.ledger import Ledger
+from tar_lab.core.ledger import Event, Ledger
 
 INSTALL = Path(__file__).resolve().parents[2]
 YES = "安装并验证 / Install and verify"
@@ -149,7 +149,7 @@ for name in sys.argv[2:]:
               str(install), *modules], install)
 
 
-def apply_approved(ledger: Ledger, qid: str, install: Path | None = None) -> None:
+def apply_approved(ledger: Ledger, qid: str, install: Path | None = None) -> Event:
     """Only an explicit reply to a bound proposal authorizes writes. Replay after a crash."""
     root = (install or INSTALL).resolve()
     project = ledger.path.parent
@@ -165,10 +165,20 @@ def apply_approved(ledger: Ledger, qid: str, install: Path | None = None) -> Non
         if len(replies) != 1 or replies[0].payload.get("auto") is not False or (
                 replies[0].payload["answer"] != proposal["approved_answer"]):
             raise ValueError("explicit human installation approval required")
+        reply = replies[0]
+        if proposals[0].kind == "maintenance.bound":
+            questions = [e for e in events if e.kind == "user.question" and e.payload["qid"] == qid]
+            if (len(questions) != 1 or questions[0].seq != proposal.get("question_seq")
+                    or reply.seq != proposal.get("reply_seq")
+                    or not questions[0].seq < reply.seq < proposals[0].seq):
+                raise ValueError("binding must identify the original question and human reply")
+        elif reply.seq <= proposals[0].seq:
+            raise ValueError("approval must follow its proposal")
         if str(root) != receipt["install"]:
             raise ValueError("this approval belongs to another installation")
-        if any(e.kind == "maintenance.verified" and e.payload["qid"] == qid for e in events):
-            return
+        for event in events:
+            if event.kind == "maintenance.verified" and event.payload["qid"] == qid:
+                return event
         _blob(project, receipt["sha256"])
         files = receipt["files"]
         meta = {"qid": qid, "sha256": receipt["sha256"], "reply_seq": replies[0].seq}
@@ -196,18 +206,20 @@ def apply_approved(ledger: Ledger, qid: str, install: Path | None = None) -> Non
                     _replace(path, _blob(project, hashes["before"]))
             ledger.append("maintenance.rolled_back", None, meta)
             raise
-        ledger.append("maintenance.verified", None, {**meta, "files": files})
+        return ledger.append("maintenance.verified", None, {**meta, "files": files})
 
 
 def handle_replies(ledger: Ledger) -> None:
     events = ledger.events()
-    pending = {e.payload["qid"] for e in events if e.kind == "user.question"
-               and e.payload.get("purpose") == "platform_patch"}
-    pending -= {e.payload["qid"] for e in events
-                if e.kind in ("maintenance.verified", "maintenance.failed")}
+    proposals = {e.payload["qid"]: e.payload["approved_answer"] for e in events
+                 if e.kind in ("user.question", "maintenance.bound")
+                 and e.payload.get("purpose") == "platform_patch"}
+    completed = {e.payload["qid"] for e in events
+                 if e.kind in ("maintenance.verified", "maintenance.failed")}
     for e in events:
-        if e.kind == "user.reply" and e.payload["qid"] in pending and (
-                e.payload.get("auto") is False and e.payload["answer"] == YES):
+        if (e.kind == "user.reply" and (qid := e.payload["qid"]) in proposals
+                and qid not in completed and e.payload.get("auto") is False
+                and e.payload["answer"] == proposals[qid]):
             try:
                 apply_approved(ledger, e.payload["qid"])
             except (ValueError, OSError, subprocess.SubprocessError) as exc:

@@ -804,13 +804,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         ledger = Ledger(path)
         try:
-            apply_approved(ledger, args.qid)
+            verification = apply_approved(ledger, args.qid)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             print(f"Patch installation failed: {exc}", file=sys.stderr)
             return 1
         finally:
             ledger.close()
-        print(f"Patch verified for {args.qid}.")
+        print(f"Installation verification for {args.qid}: ledger #{verification.seq}.")
         return 0
     if args.group == "doctor":
         from .core import preflight
