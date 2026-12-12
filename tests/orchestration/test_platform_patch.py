@@ -84,3 +84,11 @@ def test_dispatch_reviewed_binding_to_prior_approval(tmp_path: Path, monkeypatch
     assert (root / "tests/feature.py").exists() is not wrong_reference
     assert len(lab._events("maintenance.verified")) == int(not wrong_reference)
     assert len(lab._events("maintenance.failed")) == int(wrong_reference)
+
+
+def test_reload_receipt_reaches_pi(tmp_path: Path) -> None:
+    lab, _ = make_lab(tmp_path, FakeModel([]))
+    charter = lab.charter()
+    assert charter is not None
+    lab.ledger.append("maintenance.reloaded", None, {"qid": "q1", "sha256": "abc123"})
+    assert "maintenance.reloaded q1: abc123" in lab.context(charter)

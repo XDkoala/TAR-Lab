@@ -93,7 +93,7 @@ def _model_of(agent: MainAgent) -> str:
 LabStatus = Literal["intake", "working", "busy", "waiting", "error", "finished", "suspended"]
 WAKE = frozenset({"project.charter", "project.resumed", "order.finished", "order.cancelled",
                   "user.reply", "user.message", "order.over_budget", "lab.idle",
-                  "maintenance.verified", "maintenance.failed",
+                  "maintenance.verified", "maintenance.failed", "maintenance.reloaded",
                   "lab.deadline", "lab.question_held", "lab.budget", "lab.order_rejected",
                   "lab.human_review_answer", "lab.charter_proposal_answer"})
 # While orders run, only these (and urgent user messages) wake the main agent at once.
@@ -1827,7 +1827,7 @@ class Lab:
                       f"{r['answer']}{' (default taken: no reply in time)' if r['auto'] else ''}")
             text = e.payload.get("asked", e.payload["text"])
             lines.append(f"- {e.payload['qid']} [{e.payload['kind']}] {text[:300]} -> {answer}")
-        for event in self._events("maintenance.verified", "maintenance.failed")[-5:]:
+        for event in self._events("maintenance.verified", "maintenance.failed", "maintenance.reloaded")[-5:]:
             lines.append(f"- {event.kind} {event.payload['qid']}: "
                          f"{event.payload.get('error') or event.payload.get('sha256')}")
         lines.append("## Messages from the user")
