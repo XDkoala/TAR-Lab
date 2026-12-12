@@ -12,6 +12,7 @@ import json
 import math
 import re
 import shutil
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -42,6 +43,7 @@ from tar_lab.core.families import family
 from tar_lab.core.ledger import Event, Ledger
 from tar_lab.core.pricing import Spend, project_spend
 from tar_lab.core.workorder import Limits, Usage, WorkOrder
+from tar_lab.evolution import patches
 from tar_lab.i18n import pick
 from tar_lab.integrations.ai_scientist.task import task_problems
 from tar_lab.integrations.cli_agents.process import quota_error
@@ -91,6 +93,7 @@ def _model_of(agent: MainAgent) -> str:
 LabStatus = Literal["intake", "working", "busy", "waiting", "error", "finished", "suspended"]
 WAKE = frozenset({"project.charter", "project.resumed", "order.finished", "order.cancelled",
                   "user.reply", "user.message", "order.over_budget", "lab.idle",
+                  "maintenance.verified", "maintenance.failed",
                   "lab.deadline", "lab.question_held", "lab.budget", "lab.order_rejected",
                   "lab.human_review_answer", "lab.charter_proposal_answer"})
 # While orders run, only these (and urgent user messages) wake the main agent at once.
@@ -608,6 +611,7 @@ class Lab:
             self.kernel.recover()  # only orders left by a previous, dead loop
             self._recovered = True
             self._preflight_report(charter)
+        patches.handle_replies(self.ledger)
         # Timers first: a timeout default that confirms finishing is applied in the same step.
         if self._timers(charter) == "suspended":
             return "suspended"
@@ -1217,13 +1221,23 @@ class Lab:
             qid = f"q{ev.seq}-{i}"
             if qid in asked:
                 continue
-            payload: dict[str, Any] | None = {"qid": qid, **q}
-            if q.get("kind") == "approval" and q.get("point", "none") != "none":
-                payload = self._approval_question({"qid": qid, **q}, charter)
+            clean = {k: v for k, v in q.items() if k not in ("purpose", "patch", "approved_answer")}
+            clean["qid"] = qid
+            payload: dict[str, Any] | None = clean
+            if q.get("kind") == "platform_patch":
+                if any(e.payload["qid"] == qid for e in self._events("maintenance.failed")):
+                    continue
+                try:
+                    payload = patches.question(self.kernel.project.root, qid, q)
+                except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as exc:
+                    self.ledger.append("maintenance.failed", None, {"qid": qid, "error": str(exc)})
+                    continue
+            elif q.get("kind") == "approval" and q.get("point", "none") != "none":
+                payload = self._approval_question(clean, charter)
             if payload is None:
                 continue
             self.ledger.append("user.question", None, payload)
-            subject = "Approval needed" if q["kind"] == "approval" else "Question"
+            subject = "Approval needed" if payload["kind"] == "approval" else "Question"
             self._notify(f"{subject}: {charter.title}", question_text(qid, payload))
 
     def _gate_lines(self, charter: Charter) -> list[str]:
@@ -1813,6 +1827,9 @@ class Lab:
                       f"{r['answer']}{' (default taken: no reply in time)' if r['auto'] else ''}")
             text = e.payload.get("asked", e.payload["text"])
             lines.append(f"- {e.payload['qid']} [{e.payload['kind']}] {text[:300]} -> {answer}")
+        for event in self._events("maintenance.verified", "maintenance.failed")[-5:]:
+            lines.append(f"- {event.kind} {event.payload['qid']}: "
+                         f"{event.payload.get('error') or event.payload.get('sha256')}")
         lines.append("## Messages from the user")
         msgs = self._events("user.message")
         lines += [f"- [{e.ts:%Y-%m-%d %H:%M} UTC]{' NEW' if e.seq > since else ''}"

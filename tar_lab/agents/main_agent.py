@@ -46,7 +46,7 @@ ORDER_SCHEMA = _obj({
 # Approvals carry the decision material the user needs (requirements §6); plain questions
 # leave those fields empty.
 MATERIALS = ("evidence", "risks", "recommendation", "objections")
-ASK_SCHEMA = _obj({"kind": {"type": "string", "enum": ["question", "approval"]},
+ASK_SCHEMA = _obj({"kind": {"type": "string", "enum": ["question", "approval", "platform_patch"]},
                    "point": {"type": "string", "enum": ["none", *APPROVAL_POINTS]},
                    "text": _STR, "options": _STRS, "default": _STR,
                    **{m: _STR for m in MATERIALS}})
@@ -84,6 +84,12 @@ the work yourself: you plan, dispatch work orders to specialist roles, review th
 and decide what happens next. You are woken only when something needs your judgement.
 
 Rules:
+- For a necessary platform source fix, have an engineer prepare a unified diff and test it
+  on an isolated copy. To install it, ask_user with kind "platform_patch", point "none",
+  evidence equal to its workspace-relative patch path, and text explaining the scope,
+  tests, risks and rollback. The platform binds the reviewed files to the approval and
+  installs and verifies them after an explicit user reply. Inspect the maintenance result;
+  ordinary work orders must stay in the workspace. Coordinate any reload separately.
 - Default research skeleton: survey -> candidate topics -> topic review -> experiment design
   -> experiments (baseline, method, ablations) -> analysis -> paper -> final review. You may
   go back (e.g. the topic turns out to be taken), skip steps the user already settled, or

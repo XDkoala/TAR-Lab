@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -685,6 +686,10 @@ def build_parser() -> argparse.ArgumentParser:
                             ("start", "start the service"), ("stop", "stop the service"),
                             ("status", "show the service state")):
         svc.add_parser(name, help=help_text).add_argument("project", type=Path)
+    maintain = groups.add_parser("apply-approved-patch", help="install and verify a reviewed "
+                                 "platform patch using its recorded human approval")
+    maintain.add_argument("project", type=Path)
+    maintain.add_argument("qid")
     groups.add_parser("notify-test", help="send a test notification (console and email)")
     reply = groups.add_parser("reply", help="answer a question or approval")
     reply.add_argument("project", type=Path)
@@ -789,6 +794,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         checks = smoke(executor)
         print("\n".join(c.line(executor) for c in checks))
         return 0 if all(c.ok for c in checks) else 1
+    if args.group == "apply-approved-patch":
+        from .core.ledger import Ledger
+        from .evolution.patches import apply_approved
+
+        path = args.project.resolve() / "ledger.sqlite"
+        if not path.is_file():
+            print(f"Not a project: {args.project}", file=sys.stderr)
+            return 1
+        ledger = Ledger(path)
+        try:
+            apply_approved(ledger, args.qid)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            print(f"Patch installation failed: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            ledger.close()
+        print(f"Patch verified for {args.qid}.")
+        return 0
     if args.group == "doctor":
         from .core import preflight
         from .orchestration.lab import ROLES
