@@ -148,37 +148,50 @@ class Transport:
     def run(self, command: str, timeout: float) -> Completed:
         return self.sh(f"bash -lc {shlex.quote(command)}", timeout=timeout)
 
-    def start_job(self, command: str) -> str:
-        job = f"j{secrets.token_hex(4)}"
-        d = f"{JOBS}/{job}"
+    def start_job(self, command: str, *, limit_seconds: int | None = None,
+                  job_id: str | None = None) -> str:
+        job = job_id or f"j{secrets.token_hex(4)}"
+        d = self._job_dir(job)
         inner = f"(\n{command}\n)\nprintf '%s' $? > {d}/exit"  # a subshell: `exit` in it
-        script = (f"mkdir -p {d} && printf '%s' {shlex.quote(command)} > {d}/command && "
-                  f"(setsid nohup bash -lc {shlex.quote(inner)} > {d}/log 2>&1 < /dev/null & "
+        runner = "bash -lc"
+        if limit_seconds is not None:
+            if limit_seconds <= 0:
+                raise RemoteError("no time left for the queue")
+            runner = f"timeout -k 5 {int(limit_seconds)} bash -lc"
+        script = (f"mkdir -p {JOBS} && mkdir {d} && printf '%s' {shlex.quote(command)} > {d}/command && "
+                  f"(setsid nohup {runner} {shlex.quote(inner)} > {d}/log 2>&1 < /dev/null & "
                   f"echo $! > {d}/pid) && echo started")
         done = self.sh(script, timeout=60)
         if not done.ok or "started" not in done.stdout:
             raise RemoteError(f"could not start the job: {(done.stderr or done.stdout)[:500]}")
         return job
 
-    def job(self, job: str, tail: int = 60) -> dict[str, object]:
+    def job(self, job: str, tail: int = 60, *, timeout: float = 60) -> dict[str, object]:
         d = self._job_dir(job)
         done = self.sh(f"test -d {d} || {{ echo missing; exit 3; }}; "
-                       f"if test -f {d}/exit; then echo \"exit $(cat {d}/exit)\"; "
+                       f"if test -s {d}/exit; then echo \"exit $(cat {d}/exit)\"; "
                        f"elif kill -0 \"$(cat {d}/pid 2>/dev/null)\" 2>/dev/null; then "
                        f"echo running; else echo stopped; fi; tail -n {int(tail)} {d}/log",
-                       timeout=60)
+                       timeout=timeout)
         if done.code == 3:
             raise RemoteError(f"no job {job}")
+        if not done.ok:
+            raise RemoteError(f"job status unavailable: {done.stderr[:300]}")
         first, _, log = done.stdout.partition("\n")
         state, _, code = first.partition(" ")
+        if state not in {"running", "stopped", "exit"} or (state == "exit" and not code.isdigit()):
+            raise RemoteError("invalid job status")
         return {"job": job, "state": "finished" if state == "exit" else state,
                 "exit_code": int(code) if code.strip().lstrip("-").isdigit() else None,
                 "log_tail": log}
 
     def kill(self, job: str) -> None:
         d = self._job_dir(job)
-        self.sh(f"pid=$(cat {d}/pid 2>/dev/null) && kill -TERM -- -$pid 2>/dev/null; "
-                f"kill -TERM $pid 2>/dev/null; true", timeout=60)
+        done = self.sh(f"test -s {d}/exit && exit 0; pid=$(cat {d}/pid) || exit 1; "
+                       f"kill -TERM -- -$pid 2>/dev/null || kill -TERM $pid 2>/dev/null",
+                       timeout=30)
+        if not done.ok:
+            raise RemoteError("could not confirm the stop request")
 
     def jobs(self) -> list[str]:
         done = self.sh(f"ls {JOBS} 2>/dev/null || true", timeout=60)

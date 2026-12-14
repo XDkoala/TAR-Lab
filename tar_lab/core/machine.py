@@ -23,7 +23,7 @@ def describe(root: Path) -> str:
     free_gb = shutil.disk_usage(root).free / 1e9
     gpu_lines = gpus() or ["none detected"]
     return "\n".join([
-        "Compute available to this project: the local machine only (no cloud or rented GPUs).",
+        "Local workstation inventory (remote resources are configured separately):",
         f"- OS: {platform.system()} {platform.release()}; CPU threads: {os.cpu_count()}",
         *(f"- GPU: {g}" for g in gpu_lines),
         f"- Free disk at the project: {free_gb:.0f} GB",

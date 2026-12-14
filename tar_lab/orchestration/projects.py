@@ -42,6 +42,7 @@ from . import executors as registry
 from .kernel import Kernel, McpHook, Project
 from .lab import Lab
 from .notify import default_notifier
+from .remote_lab import load_final_runtime
 
 
 class NotAProject(ValueError):
@@ -102,7 +103,7 @@ def open_lab(root: Path, on_attention: Callable[[str, OrderState], None] | None 
     return Lab(k, agent, default_notifier(), tiers=registry.tiers(k.executors),
                check_requirements=True, dispatcher=dispatcher,
                venue_brief=venue_brief, venue_facts=venue_facts, memory=Memory(),
-               remote_hosts=_remote_hosts())
+               remote_hosts=_remote_hosts(), final_runtime=load_final_runtime(k.project.root))
 
 
 def _remote_hosts() -> dict[str, Any]:

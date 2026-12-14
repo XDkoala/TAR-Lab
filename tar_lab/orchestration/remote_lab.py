@@ -17,11 +17,16 @@ suspended. Before that it brings ``results/`` back (except ``results/final/``, w
 
 from __future__ import annotations
 
+import math
+import tomllib
 from collections.abc import Mapping
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from tar_lab.core.compute import LEASE_ENDED, LEASE_STARTED, open_leases
+from tar_lab.core.ledger import Event
 from tar_lab.i18n import pick
 from tar_lab.remote.config import Host, RemoteError
 
@@ -35,6 +40,28 @@ STARTED_EN = "It is running"
 DECLINED = "不用远程机器"
 DECLINED_EN = "Do not use the remote machine"
 REMOTE_ROLES = frozenset({"engineer"})
+FINAL_HOST = "hy4070ti24900"
+
+
+@dataclass(frozen=True)
+class FinalRuntime:
+    max_minutes: float
+    lease_hours: float
+
+
+def load_final_runtime(project: Path) -> FinalRuntime | None:
+    """Opt in per project through operator configuration next to its ledger."""
+    path = project / "sealed_runtime.toml"
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    minutes, hours = raw.get("max_minutes"), raw.get("lease_hours")
+    if (not isinstance(minutes, (int, float)) or not isinstance(hours, (int, float))
+            or isinstance(minutes, bool) or isinstance(hours, bool)
+            or not (0 < minutes < hours * 60 < math.inf)):
+        raise ValueError(f"{path}: require finite 0 < max_minutes < lease_hours * 60")
+    return FinalRuntime(minutes, hours)
 
 
 
@@ -75,6 +102,11 @@ def remote_lines(lab: Lab) -> list[str]:
         lines.append(f"- {h.name}: {h.gpu or 'GPU unknown'}, {price}, {h.billing} billing, "
                      f"{_idle_note(h)}, cap {h.max_hours:g} h; "
                      f"{state}")
+    if (policy := lab.final_runtime) and FINAL_HOST in hosts:
+        lines.append(f"- Long sealed final_eval on {FINAL_HOST}: use role engineer, compute remote "
+                     f"and request the measured wall time in minutes (up to {policy.max_minutes:g}). "
+                     f"A fresh {policy.lease_hours:g} h lease is required; wait for any open "
+                     "remote lease to settle first.")
     if waiting := held(lab):
         lines.append(f"- waiting for the machine: {', '.join(o['order_id'] for o in waiting)}")
     return lines
@@ -88,7 +120,9 @@ def remote_order(lab: Lab, oid: str, o: Mapping[str, Any], minutes: float, kind:
     if host is None:
         return lab._reject(oid, "no remote machine is configured (remote.toml); run it "
                                  "on this machine or change the plan")
-    if remote_lease(lab) is not None:
+    if (active := remote_lease(lab)) is not None:
+        if active.get("sealed_order"):
+            return lab._reject(oid, "the remote lease is reserved for a sealed final evaluation")
         return dispatch_remote(lab, oid, o, minutes, kind, host, charter)
     worst = host.marginal_usd_per_hour * host.max_hours
     left = charter.budget_usd - lab.spend().usd
@@ -180,7 +214,7 @@ def remote_replies(lab: Lab, charter: Charter) -> None:
 
 def start_lease(lab: Lab, host: Host, charter: Charter) -> None:
     try:
-        facts = lab.remote_transport(host).probe()
+        _open_lease(lab, host)
     except RemoteError as exc:
         lab.ledger.append("remote.unreachable", None, {"host": host.name,
                                                         "error": str(exc)[:500]})
@@ -193,6 +227,15 @@ def start_lease(lab: Lab, host: Host, charter: Charter) -> None:
                                    {"order_id": o["order_id"], "dispatched": False})
                 lab._reject(o["order_id"], f"{host.name} is unreachable: {exc}")
         return
+    for o in held(lab):
+        lab.ledger.append("remote.released", o["order_id"],
+                           {"order_id": o["order_id"], "dispatched": True})
+        dispatch_remote(lab, o["order_id"], o["order"], o["minutes"], o["kind"], host,
+                              charter)
+
+
+def _open_lease(lab: Lab, host: Host, sealed_order: str = "") -> Event:
+    facts = lab.remote_transport(host).probe()
     watchdog = ""
     if host.platform_stops and host.watchdog_minutes:
         try:
@@ -208,14 +251,47 @@ def start_lease(lab: Lab, host: Host, charter: Charter) -> None:
              "started_at": lab.clock().isoformat(), "status": "running", "ssh": host.ssh,
              "meta": {"host": host.name, "provider": host.provider, "billing": host.billing,
                       "price": host.price_note, "watchdog": watchdog, **facts}}
-    lab.ledger.append(LEASE_STARTED, None, {
+    return lab.ledger.append(LEASE_STARTED, None, {
         "lease": lease, "order_id": None, "max_hours": host.max_hours,
-        "worst_case_usd": host.marginal_usd_per_hour * host.max_hours})
-    for o in held(lab):
-        lab.ledger.append("remote.released", o["order_id"],
-                           {"order_id": o["order_id"], "dispatched": True})
-        dispatch_remote(lab, o["order_id"], o["order"], o["minutes"], o["kind"], host,
-                              charter)
+        "worst_case_usd": host.marginal_usd_per_hour * host.max_hours,
+        **({"sealed_order": sealed_order} if sealed_order else {})})
+
+
+def reserve_final(lab: Lab, oid: str, minutes: float, deadline: datetime,
+                  charter: Charter, policy: FinalRuntime) -> dict[str, Any]:
+    host = (lab.remote_hosts or {}).get(FINAL_HOST)
+    if host is None or host.start != "always_on":
+        raise RemoteError(f"a long sealed final requires the always-on {FINAL_HOST}")
+    if policy.lease_hours < host.max_hours:
+        raise RemoteError("the sealed lease cap is below the host's default cap")
+    if remote_busy(lab) or remote_question_open(lab):
+        raise RemoteError("wait for pending remote work before reserving the sealed lease")
+    active = remote_lease(lab)
+    if active is not None and active.get("sealed_order") != oid:
+        raise RemoteError("wait for the existing remote lease to settle before reserving "
+                          "a new sealed lease")
+    if active is None:
+        if any(e.payload.get("sealed_order") == oid for e in lab._events(LEASE_STARTED)):
+            raise RemoteError("this order's sealed lease has already ended")
+        worst = host.marginal_usd_per_hour * policy.lease_hours
+        left = charter.budget_usd - lab.spend().usd
+        if worst > left:
+            raise RemoteError(f"sealed lease could cost ${worst:.2f}; ${left:.2f} remains")
+        try:
+            event = _open_lease(lab, replace(host, max_hours=policy.lease_hours), oid)
+        except RemoteError as exc:
+            raise RemoteError(f"{host.name} is unreachable: {exc}") from exc
+    else:
+        event = _lease_event(lab, active)
+    lease_seconds = event.payload["max_hours"] * 3600
+    ends = deadline
+    if lease_seconds < (deadline - event.ts).total_seconds():
+        ends = event.ts + timedelta(seconds=lease_seconds)
+    if (ends - lab.clock()).total_seconds() <= minutes * 60:
+        stop_remote(lab, "insufficient time left for the sealed order")
+        raise RemoteError("the full sealed order no longer fits before the lease or deadline")
+    return {"remote": host.name, "sealed_lease": event.payload["lease"]["id"],
+            "sealed_deadline": ends.isoformat()}
 
 
 # ---- upkeep -----------------------------------------------------------------------
@@ -240,8 +316,15 @@ def remote_upkeep(lab: Lab) -> None:
     now = lab.clock()
     if host is None:
         return stop_remote(lab, "the host is no longer configured")
-    if (now - started).total_seconds() / 3600 >= host.max_hours:
-        return stop_remote(lab, f"its {host.max_hours:g} h cap was reached")
+    cap = float(lease["max_hours"]) if lease.get("sealed_order") else host.max_hours
+    if (now - started).total_seconds() / 3600 >= cap:
+        return stop_remote(lab, f"its {cap:g} h cap was reached")
+    if oid := lease.get("sealed_order"):
+        state = lab.ledger.orders().get(oid)
+        if (state is not None and state.terminal) or any(
+            e.kind == "lab.order_rejected" for e in lab.ledger.events(oid)
+        ):
+            return stop_remote(lab, "its sealed order ended")
     _keep_in_touch(lab, host, now)
     if remote_busy(lab) or host.billing != "hourly" or not host.idle_minutes:
         return None
@@ -318,6 +401,6 @@ def stop_remote(lab: Lab, reason: str) -> None:
                       f"result files brought back; {note}. {problem}"))
 
 
-def _lease_event(lab: Lab, lease: Mapping[str, Any]) -> Any:
+def _lease_event(lab: Lab, lease: Mapping[str, Any]) -> Event:
     return next(e for e in lab._events(LEASE_STARTED)
                 if e.payload["lease"]["id"] == lease["lease"]["id"])

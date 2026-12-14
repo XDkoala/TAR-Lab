@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,7 @@ def find_codex() -> str:
 
 @dataclass
 class CodexExecutor:
+    supports_remote_wait = True
     model: str = "gpt-6.2-sol"
     reasoning_effort: str = "medium"
     # Codex's bwrap sandbox needs unprivileged user namespaces, which Ubuntu 24.04 blocks by
@@ -90,9 +92,23 @@ class CodexExecutor:
         d = attempt.attempt_dir
         d.mkdir(parents=True, exist_ok=True)
         schema, last, prompt = d / "schema.json", d / "last_message.json", d / "prompt.md"
-        schema.write_text(json.dumps(RESULT_SCHEMA))
-        prompt.write_text(render_prompt(attempt.order, resume=attempt.resume_session is not None,
-                                         mcp_servers=list(attempt.mcp_servers)))
+        spec = deepcopy(RESULT_SCHEMA)
+        body = render_prompt(attempt.order, resume=attempt.resume_session is not None,
+                             mcp_servers=list(attempt.mcp_servers))
+        if attempt.remote_wakeup is not None:
+            spec["properties"]["status"]["enum"].append("wait_remote")
+            body += (
+                "\n\n## Remote job handoff (mandatory for long jobs)\n"
+                "After remote_job_start, remote_job_queue or remote_final start, immediately "
+                "end the turn with status wait_remote, summary EXACTLY the returned job_id "
+                "and empty deliverables and sources. Do not sleep, poll or write a polling loop. "
+                "Python monitors the job without model calls and resumes this session to "
+                "collect, verify and report results. Waiting counts against wall time. "
+                "Never re-launch a job just because this session resumed.\n"
+                f"Remaining order time: {int(attempt.timeout_seconds)} seconds.\n"
+                + attempt.remote_wakeup)
+        schema.write_text(json.dumps(spec))
+        prompt.write_text(body)
         last.unlink(missing_ok=True)
         state: dict[str, Any] = {"session": attempt.resume_session, "usage": Usage(),
                                  "error": None}
@@ -120,7 +136,7 @@ class CodexExecutor:
                   "wall_seconds": round(outcome.wall_seconds, 1)}
         if outcome.timed_out:
             return WorkResult("limit_exceeded", "Stopped at the wall-time limit.", **common)
-        report = _read_report(last)
+        report = _read_report(last, allow_wait=attempt.remote_wakeup is not None)
         if report is None:
             error = state["error"] or tail(d / "stderr.log") or f"exit code {outcome.returncode}"
             return WorkResult("crashed", "No final report from codex.", error=error, **common)
@@ -202,12 +218,13 @@ def _usage(u: dict[str, Any]) -> Usage:
                  u.get("output_tokens", 0))
 
 
-def _read_report(path: Path) -> dict[str, Any] | None:
+def _read_report(path: Path, *, allow_wait: bool = False) -> dict[str, Any] | None:
     try:
         data = json.loads(path.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return None
-    if not isinstance(data, dict) or data.get("status") not in REPORTED_STATUSES:
+    if not isinstance(data, dict) or (data.get("status") not in REPORTED_STATUSES
+                                      and not (allow_wait and data.get("status") == "wait_remote")):
         return None
     if not isinstance(data.get("summary"), str):
         return None

@@ -20,6 +20,7 @@ from tar_lab.orchestration.lab import Lab
 
 from . import render
 from .app import STYLE, Tui, _history_file
+from .keyboard import CANCEL_KEYS
 from .state import ProjectState
 from .system import runner_pids, start_background
 
@@ -53,11 +54,14 @@ def _ask(console: Console, spinner: _Spinner) -> Callable[[Question], str]:
         spinner.status.stop()
         try:
             if not q.options:
-                return prompt(f"{q.text}\n[{tr('默认', 'default')}: {q.default}] › ", style=STYLE)
+                return prompt(f"{q.text}\n[{tr('默认', 'default')}: {q.default}] › ",
+                              style=STYLE, key_bindings=CANCEL_KEYS)
             options = [(o, o) for o in q.options] + [("\0custom", tr("自己输入…", "Type my own…"))]
-            picked = choice(message=q.text, options=options,
+            picked = choice(message=q.text, options=options, key_bindings=CANCEL_KEYS,
                             default=q.default if q.default in q.options else None, style=STYLE)
-            return prompt("› ", style=STYLE) if picked == "\0custom" else picked
+            if picked == "\0custom":
+                return prompt("› ", style=STYLE, key_bindings=CANCEL_KEYS)
+            return picked
         finally:
             spinner.status.update(tr("主 Agent 正在整理…", "The main agent is drafting…"))
             spinner.status.start()
@@ -72,11 +76,12 @@ def create_project(console: Console, base: Path, lab_for: Callable[[Path], Lab],
                           "New research project: say in one sentence what you want, e.g. "
                           "\"write a world-model paper good enough for a CCF B venue\"."),
                        style="grey62"))
-    idea = prompt(tr("想法 › ", "Idea › "), style=STYLE).strip()
+    idea = prompt(tr("想法 › ", "Idea › "), style=STYLE, key_bindings=CANCEL_KEYS).strip()
     if not idea:
         return None
     default = f"projects/project-{datetime.now():%Y%m%d-%H%M}"
-    where = prompt(tr("项目目录 › ", "Project directory › "), default=default, style=STYLE).strip() or default
+    where = prompt(tr("项目目录 › ", "Project directory › "), default=default,
+                   style=STYLE, key_bindings=CANCEL_KEYS).strip() or default
     root = (base / where).resolve()
     if (root / "ledger.sqlite").exists():
         console.print(Text(tr(f"{root} 已经是一个项目。", f"{root} is already a project."), style="red"))
@@ -91,7 +96,7 @@ def create_project(console: Console, base: Path, lab_for: Callable[[Path], Lab],
             console.print(render.charter_panel(charter))
             return choice(message=tr("按这份章程立项？", "Start the project with this charter?"),
                           options=[("yes", tr("确认立项", "Start")), ("no", tr("取消", "Cancel"))],
-                          style=STYLE) == "yes"
+                          style=STYLE, key_bindings=CANCEL_KEYS) == "yes"
         charter = lab.start(idea, ask=_ask(console, spinner), confirm=confirm)
     if charter is None:
         console.print(Text(tr("未立项；再次运行 tarlab 可以重新开始。",
@@ -114,19 +119,23 @@ def main(project: Path | None, *, lab_for: Callable[[Path], Lab],
         try:
             picked = (choice(message=tr("打开哪个项目？", "Open which project?"),
                              options=[*options, (NEW, tr("新建项目…", "New project…"))],
-                             style=STYLE) if options else NEW)
+                             style=STYLE, key_bindings=CANCEL_KEYS) if options else NEW)
             project = (create_project(console, base, lab_for, init, after_charter)
                        if picked == NEW else Path(picked))
         except (KeyboardInterrupt, EOFError):
             return 130
         if project is None:
             return 1
-        start = picked == NEW and choice(
-            message=tr("现在在后台开始运行这个项目？", "Start running this project now?"),
-            options=[("service", tr("开始，并设为常驻服务（崩溃或重启后自动恢复）",
-                                    "Start as a service (restarts after a crash or reboot)")),
-                     ("yes", tr("开始", "Start")),
-                     ("no", tr("稍后用 /run 启动", "Later, with /run"))], style=STYLE)
+        try:
+            start = picked == NEW and choice(
+                message=tr("现在在后台开始运行这个项目？", "Start running this project now?"),
+                options=[("service", tr("开始，并设为常驻服务（崩溃或重启后自动恢复）",
+                                        "Start as a service (restarts after a crash or reboot)")),
+                         ("yes", tr("开始", "Start")),
+                         ("no", tr("稍后用 /run 启动", "Later, with /run"))],
+                style=STYLE, key_bindings=CANCEL_KEYS)
+        except (KeyboardInterrupt, EOFError):
+            start = "no"
         if start == "service":
             service.install(project)
         if start in ("service", "yes"):

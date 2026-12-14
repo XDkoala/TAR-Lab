@@ -212,6 +212,12 @@ Debian 将 /usr/share/texmf/web2c/texmf.cnf 链接至 /usr/share/texlive/texmf-d
 - **验证**：`tests/test_memory.py` 新增上述写法的遮蔽用例、不误遮的正文用例、批量目录里的汇总和 README、多个汇总名按批量处理；全部检查通过。
 - **剩余风险**：遮蔽只按常见写法匹配，不能保证遮住所有密钥；导入私人材料前用 `--dry-run` 看一遍发给模型的内容。
 
+## FIX-016 平台补丁获批后仍要求用户手动安装（2026-12-13）
+
+执行工单只能写研究工作区，原先主 Agent 缺少发布已批准平台补丁的入口。现在工程师在隔离副本制作并测试补丁，主 Agent 通过 `ask_user.kind=platform_patch` 提交 Python 源文件补丁。审批显示工作区相对路径、受影响文件和 SHA-256。运行器在收到该问题的明确人工同意后，按保存的前后内容安装，并用独立解释器校验导入和安装路径。基线变动会阻止安装，安装验证失败时恢复原文件。事件和复核材料保存在项目账本及 `maintenance/blobs`。默认答案为拒绝。
+
+已记录的同一补丁审批可由维护入口 `tarlab apply-approved-patch PROJECT QID` 重试。服务重载由项目根据工单和租约单独安排。回归见 `tests/orchestration/test_platform_patch.py`。
+
 ## 自动修复能力的建设顺序
 
 1. 先让错误可复现、可分类，并有明确的输入输出约定。

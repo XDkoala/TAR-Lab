@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from tar_lab.core.charter import Charter
-from tar_lab.core.ledger import Event, Ledger, OrderState
+from tar_lab.core.ledger import Event, Ledger, OrderState, messages_read_through
 from tar_lab.core.pricing import order_cost, project_spend
 from tar_lab.core.workorder import Usage
 from tar_lab.orchestration.kernel import Project
@@ -40,6 +40,7 @@ class AgentView:
     goal: str = ""
     summary: str = ""
     gpu_mib: int | None = None
+    waiting_job: str = ""
 
 
 @dataclass
@@ -102,14 +103,17 @@ class ProjectState:
         elapsed = state.used_seconds
         if state.status == "running" and state.started_at is not None:
             elapsed += (now - state.started_at).total_seconds()
-        steps = (self._tail(self.project.attempt_dir(oid, state.attempts) / "events.jsonl")
-                 if state.attempts else [])
+        folder = self.project.attempt_dir(oid, state.attempts)
+        if state.remote_turn:
+            folder = folder / f"resume-{state.remote_turn}"
+        steps = (self._tail(folder / "events.jsonl")
+                 if state.attempts and not state.waiting_job else [])
         return AgentView(
             oid, state.order.role, state.order.executor, self.model_of(state.order.executor),
             state.status, state.attempts, elapsed, float(state.order.limits.wall_seconds),
             state.usage, self.order_cost(state), steps, state.order.goal,
             state.result.summary if state.result else "",
-            gpu.by_pgid.get(state.pgid) if gpu and state.pgid else None)
+            gpu.by_pgid.get(state.pgid) if gpu and state.pgid else None, state.waiting_job)
 
     def _main_agent(self, decisions: int) -> AgentView | None:
         d = self.project.root / "pi" / f"decision-{decisions + 1:03d}"
@@ -133,7 +137,7 @@ class ProjectState:
                    if charters else None)
         orders = self.ledger.orders()
         decisions = by_kind.get("pi.decision", [])
-        last_decision = decisions[-1].seq if decisions else 0
+        read_through = messages_read_through(decisions[-1]) if decisions else 0
 
         spent = project_spend(events, orders, self.model_of, self.main_model).usd
 
@@ -185,7 +189,7 @@ class ProjectState:
             deep_max=charter.max_deep_searches if charter else 0,
             questions=questions,
             agents=agents,
-            unread=sum(1 for e in by_kind.get("user.message", []) if e.seq > last_decision),
+            unread=sum(1 for e in by_kind.get("user.message", []) if e.seq > read_through),
             orders=orders,
             gpu=gpu,
             undermind_calls=len(um),

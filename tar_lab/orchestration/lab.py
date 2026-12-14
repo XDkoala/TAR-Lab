@@ -12,6 +12,7 @@ import json
 import math
 import re
 import shutil
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -39,19 +40,20 @@ from tar_lab.core.charter import (
     with_required_points,
 )
 from tar_lab.core.families import family
-from tar_lab.core.ledger import Event, Ledger
+from tar_lab.core.ledger import Event, Ledger, messages_read_through
 from tar_lab.core.pricing import Spend, project_spend
 from tar_lab.core.workorder import Limits, Usage, WorkOrder
+from tar_lab.evolution import patches
 from tar_lab.i18n import pick
 from tar_lab.integrations.ai_scientist.task import task_problems
 from tar_lab.integrations.cli_agents.process import quota_error
 from tar_lab.memory import recall
 from tar_lab.memory.store import Memory, profile_brief
 from tar_lab.memory.store import brief as memory_brief
-from tar_lab.remote.config import Host
+from tar_lab.remote.config import Host, RemoteError
 from tar_lab.remote.transport import Transport
 
-from . import remote_lab
+from . import offline, remote_lab
 from .kernel import Kernel
 from .notify import ConsoleNotifier, NotificationError, Notifier
 from .remote_lab import REMOTE_ROLES
@@ -75,6 +77,8 @@ def _main_only(decision: Decision) -> str:
         return "changes the charter"
     if decision.cancel_orders:
         return "cancels orders"
+    if any(o.get("kind") == "offline" for o in decision.orders):
+        return "delegates an offline queue"
     if any(o.get("kind") == "final_eval" for o in decision.orders):
         return "dispatches the final evaluation"
     return ""
@@ -90,7 +94,9 @@ def _model_of(agent: MainAgent) -> str:
 
 LabStatus = Literal["intake", "working", "busy", "waiting", "error", "finished", "suspended"]
 WAKE = frozenset({"project.charter", "project.resumed", "order.finished", "order.cancelled",
+                  "offline.finished",
                   "user.reply", "user.message", "order.over_budget", "lab.idle",
+                  "maintenance.verified", "maintenance.failed", "maintenance.reloaded",
                   "lab.deadline", "lab.question_held", "lab.budget", "lab.order_rejected",
                   "lab.human_review_answer", "lab.charter_proposal_answer"})
 # While orders run, only these (and urgent user messages) wake the main agent at once.
@@ -214,6 +220,7 @@ class Lab:
     # Ending a project is the user's decision: ``finish`` becomes a confirmation question.
     confirm_finish: bool = True
     max_parallel: int = MAX_PARALLEL_ORDERS
+    _offline_checked: datetime | None = field(default=None, init=False)
     # Check each stage's host tools before dispatching it (tar_lab.core.preflight).
     check_requirements: bool = False
     # Optional second main agent on a cheaper model for routine wake-ups (see ``_route``).
@@ -227,6 +234,7 @@ class Lab:
     # Remote GPU machines (tar_lab.remote, ``remote.toml``); ``None`` or empty: none.
     remote_hosts: Mapping[str, Host] | None = None
     remote_transport: Callable[[Host], Transport] = Transport
+    final_runtime: remote_lab.FinalRuntime | None = None
     _workers: dict[str, threading.Thread] = field(default_factory=dict, init=False, repr=False)
     _recovered: bool = field(default=False, init=False, repr=False)
     _remote_contact: datetime | None = field(default=None, init=False, repr=False)
@@ -587,7 +595,7 @@ class Lab:
         """One pass of the loop. A step that ends or suspends the project also ends the
         remote lease, so no caller leaves a billed machine running."""
         status = self._step()
-        if status in ("finished", "suspended"):
+        if status in ("finished", "suspended") and not offline.active(self):
             remote_lab.stop_remote(self, f"the project is {status}")
         return status
 
@@ -603,17 +611,34 @@ class Lab:
             return status
         charter = self.charter()
         assert charter is not None
+        if delegated := offline.active(self):
+            if self._offline_checked is None or (
+                    self.clock() - self._offline_checked).total_seconds() >= 40:
+                try:
+                    offline.sync(self, delegated)
+                except offline.ERRORS as exc:
+                    last = self._events("offline.sync_error")
+                    if not last or last[-1].payload.get("error") != str(exc)[:400]:
+                        self.ledger.append("offline.sync_error", delegated.order_id,
+                                           {"error": str(exc)[:400]})
+                self._offline_checked = self.clock()
+            if self._urgent_message() and self._executor_available_for_offline_message():
+                return self._decide(charter)
+            return "busy"
         busy = bool(self._running())
         if not busy and not self._recovered:
             self.kernel.recover()  # only orders left by a previous, dead loop
             self._recovered = True
             self._preflight_report(charter)
+        patches.handle_replies(self.ledger)
         # Timers first: a timeout default that confirms finishing is applied in the same step.
         if self._timers(charter) == "suspended":
             return "suspended"
         decisions = self._events("pi.decision")
         if decisions:
             self._apply(decisions[-1], charter)
+            if offline.active(self):
+                return "busy"  # recovery just delegated the lease, skip ordinary upkeep
             if (status := self.status()) is not None:
                 return status
         self._check_deadline(charter)
@@ -632,7 +657,7 @@ class Lab:
         self._record_venue(charter)
         exhausted = self._budget(charter)
         agent_down = _executor_of(self._main()) in self.kernel.unavailable()
-        if busy and not agent_down and (self._urgent_message() or self._settled()):
+        if not agent_down and (self._urgent_message() or (busy and self._settled())):
             return self._decide(charter)
         if self._pause_requested():
             return "busy" if busy else self._suspend("Paused by the user.")
@@ -976,8 +1001,12 @@ class Lab:
         return any(st.status in ("pending", "interrupted")
                    for st in self.ledger.orders().values())
 
+    def _messages_read_through(self) -> int:
+        decisions = self._events("pi.decision")
+        return messages_read_through(decisions[-1]) if decisions else 0
+
     def _urgent_message(self) -> bool:
-        since = self._last_seq("pi.decision")
+        since = self._messages_read_through()
         return any(e.seq > since and e.payload.get("now") for e in self._events("user.message"))
 
     def _pause_requested(self) -> bool:
@@ -986,6 +1015,8 @@ class Lab:
 
     def _needs_decision(self) -> bool:
         since = self._last_seq("pi.decision")
+        if self._last_seq("user.message") > self._messages_read_through():
+            return True
         quiet = self._rejections_exhausted()
         return any(e.seq > since and not _confirms_finish(e)
                    and not (quiet and e.kind == "lab.order_rejected")
@@ -1082,14 +1113,20 @@ class Lab:
                                      question_text(qid, ev.payload))
         return None
 
+    def _executor_available_for_offline_message(self) -> bool:
+        return _executor_of(self._main()) not in self.kernel.unavailable()
+
     def _decide(self, charter: Charter) -> LabStatus:
         n = len(self._events("pi.decision")) + 1
         log_dir = self.kernel.project.root / "pi" / f"decision-{n:03d}"
-        context = self.context(charter)
+        messages = self._events("user.message")
+        read_through = messages[-1].seq if messages else 0
+        context = self.context(charter, messages=messages)
         route, reason = self._route()
         if route == "dispatcher" and (early := self._dispatch(context, log_dir, reason)):
             decision, usage, agent = early
-            return self._record_decision(decision, usage, agent, charter, "dispatcher", reason)
+            return self._record_decision(decision, usage, agent, charter, "dispatcher",
+                                         reason, read_through)
         agent = self._main()
         try:
             decision, usage = agent.decide(context, log_dir)
@@ -1101,16 +1138,25 @@ class Lab:
             errors = [e for e in self._events("lab.error") if e.seq > since]
             self.ledger.append("lab.error", None, {"error": str(exc)[:2000]})
             if len(errors) + 1 >= MAX_DECISION_ERRORS:
+                if offline.active(self):
+                    self.kernel.mark_unavailable(_executor_of(agent), str(exc))
+                    return "busy"
                 return self._suspend(f"The main agent failed {MAX_DECISION_ERRORS} times: {exc}")
             self._notify("Main agent error (will retry)", str(exc)[:2000])
             return "error"
-        return self._record_decision(decision, usage, agent, charter, "main", reason)
+        return self._record_decision(decision, usage, agent, charter, "main", reason, read_through)
 
     def _record_decision(self, decision: Decision, usage: Usage, agent: MainAgent,
-                         charter: Charter, by: str, reason: str) -> LabStatus:
+                         charter: Charter, by: str, reason: str, read_through: int) -> LabStatus:
+        if offline.active(self):
+            # During a delegation the local PI can answer messages, never queue a
+            # competing dispatch that might be replayed after the cloud returns.
+            decision = replace(decision, orders=(), ask_user=(), finish=False,
+                               charter_changes=(), cancel_orders=())
         ev = self.ledger.append("pi.decision", None,
                                 {"decision": decision.to_dict(), "usage": asdict(usage),
-                                 "model": _model_of(agent), "agent": by, "route": reason})
+                                 "model": _model_of(agent), "agent": by, "route": reason,
+                                 "messages_read_through": read_through})
         self._apply(ev, charter)
         return self.status() or "working"
 
@@ -1123,6 +1169,8 @@ class Lab:
         since = self._last_seq("pi.decision")
         if since == 0:
             return "main", "first plan"
+        if self._last_seq("user.message") > self._messages_read_through():
+            return "main", "user.message"
         orders = self.ledger.orders()
         triggers = [e for e in self.ledger.events() if e.seq > since and (
             e.kind in WAKE or e.kind in ("lab.error", "lab.order_rejected"))]
@@ -1166,6 +1214,8 @@ class Lab:
 
     def _apply(self, ev: Event, charter: Charter) -> None:
         decision = Decision.from_dict(ev.payload["decision"])
+        if offline.active(self) and (decision.orders or decision.finish or decision.charter_changes):
+            return
         applied = {e.payload.get("decision_seq") for e in self._events(
             "pi.message", "project.charter_changed", "lab.cancel_applied", "memory.drafted",
             "lab.charter_proposal", "memory.used")}
@@ -1173,6 +1223,8 @@ class Lab:
             self._apply_once(ev.seq, decision, charter)
             charter = self.charter() or charter
         if decision.finish:
+            if self._last_seq("user.message") > messages_read_through(ev):
+                return  # let the main agent read the last message before closing the project
             if self._finish_confirmed(ev.seq, decision, charter) \
                     and not self._events("project.finished"):
                 self.ledger.append("project.finished", None, {"summary": decision.final_summary})
@@ -1180,6 +1232,7 @@ class Lab:
                                      decision.final_summary)
             return
         handled = (set(self.ledger.orders())
+                   | {e.order_id for e in self._events("offline.authorized")}
                    | {e.order_id for e in self._events("lab.order_rejected", "remote.held")}
                    | {e.payload.get("order_id") for e in self._events("user.question")})
         remaining_minutes = (charter.deadline_hours - self._elapsed_hours()) * 60
@@ -1195,10 +1248,28 @@ class Lab:
             if remaining_minutes <= 1:
                 self._reject(oid, "deadline passed")
                 continue
-            minutes = max(1.0, min(float(o["minutes"]), MAX_ORDER_MINUTES, remaining_minutes))
             kind = o.get("kind", "work")
+            requested = float(o["minutes"])
+            long_final = (self.final_runtime is not None and kind == "final_eval"
+                          and o.get("compute") == "remote" and o["role"] in REMOTE_ROLES
+                          and requested > MAX_ORDER_MINUTES)
+            minutes = max(1.0, min(requested, MAX_ORDER_MINUTES, remaining_minutes))
             if (gate := self._gate(autonomy.stage_of(o), charter, o)):
                 self._reject(oid, gate)
+            elif kind == "offline":
+                try:
+                    if (len(decision.orders) != 1 or decision.ask_user or decision.charter_changes
+                            or ev.payload.get("agent") != "main"):
+                        raise ValueError("offline delegation must be the sole main-agent order")
+                    offline.authorize(self, oid, o, ev)
+                    self._offline_checked = None
+                except offline.ERRORS as exc:
+                    if offline.active(self):
+                        self.ledger.append("offline.sync_error", oid, {"error": str(exc)[:400]})
+                    else:
+                        self._reject(oid, f"offline dispatch refused: {exc}")
+            elif long_final:
+                self._submit_final_eval(oid, o, requested, charter)
             elif o.get("compute") == "remote" and o["role"] in REMOTE_ROLES \
                     and kind in ("work", "final_eval"):
                 remote_lab.remote_order(self, oid, o, minutes, kind, charter)
@@ -1217,13 +1288,23 @@ class Lab:
             qid = f"q{ev.seq}-{i}"
             if qid in asked:
                 continue
-            payload: dict[str, Any] | None = {"qid": qid, **q}
-            if q.get("kind") == "approval" and q.get("point", "none") != "none":
-                payload = self._approval_question({"qid": qid, **q}, charter)
+            clean = {k: v for k, v in q.items() if k not in ("purpose", "patch", "approved_answer")}
+            clean["qid"] = qid
+            payload: dict[str, Any] | None = clean
+            if q.get("kind") == "platform_patch":
+                if any(e.payload["qid"] == qid for e in self._events("maintenance.failed")):
+                    continue
+                try:
+                    payload = patches.question(self.kernel.project.root, qid, q)
+                except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as exc:
+                    self.ledger.append("maintenance.failed", None, {"qid": qid, "error": str(exc)})
+                    continue
+            elif q.get("kind") == "approval" and q.get("point", "none") != "none":
+                payload = self._approval_question(clean, charter)
             if payload is None:
                 continue
             self.ledger.append("user.question", None, payload)
-            subject = "Approval needed" if q["kind"] == "approval" else "Question"
+            subject = "Approval needed" if payload["kind"] == "approval" else "Question"
             self._notify(f"{subject}: {charter.title}", question_text(qid, payload))
 
     def _gate_lines(self, charter: Charter) -> list[str]:
@@ -1399,6 +1480,17 @@ class Lab:
                            params: Mapping[str, Any] | None = None) -> None:
         """Seal ``eval/final/`` and the frozen candidate, then run the protocol once. Another
         final evaluation is looking at the test set again, so only the user can allow it."""
+        policy = self.final_runtime if minutes > MAX_ORDER_MINUTES else None
+        if minutes > MAX_ORDER_MINUTES:
+            if policy is None or minutes > policy.max_minutes:
+                return self._reject(oid, "requested minutes exceed the configured sealed limit")
+            charter = self.charter() or charter
+            if gate := self._gate(autonomy.stage_of(o), charter, o):
+                return self._reject(oid, gate)
+            deadline = (self._events("project.charter")[0].ts
+                        + timedelta(hours=charter.deadline_hours))
+            if (deadline - self.clock()).total_seconds() <= minutes * 60:
+                return self._reject(oid, "the full sealed order does not fit before the deadline")
         ws = self.kernel.project.workspace
         problems = seal.problems(ws)
         if problems:
@@ -1429,8 +1521,17 @@ class Lab:
             self.ledger.append("user.question", None, payload)
             self._notify(f"Approval needed: {charter.title}", question_text(qid, payload))
             return None
-        self.ledger.append("eval.sealed", oid, {"files": seal.fingerprint(ws),
-                                                "rerun": bool(earlier)})
+        files = seal.fingerprint(ws)
+        existing = [e for e in self.ledger.events(oid) if e.kind == "eval.sealed"] if policy else []
+        if existing and existing[0].payload["files"] != files:
+            return self._reject(oid, "the accepted seal for this order has changed")
+        if policy is not None:
+            try:
+                params = remote_lab.reserve_final(self, oid, minutes, deadline, charter, policy)
+            except RemoteError as exc:
+                return self._reject(oid, str(exc))
+        if not existing:
+            self.ledger.append("eval.sealed", oid, {"files": files, "rerun": bool(earlier)})
         self.kernel.submit(self._work_order(oid, o, minutes, role="engineer",
                                             params={"final_eval": True, **(params or {})}))
         return None
@@ -1444,6 +1545,16 @@ class Lab:
             if q is None or q["qid"] in done:
                 continue
             approved = e.payload["answer"].strip() in (RERUN_YES, RERUN_YES_EN)
+            oid = q["order_id"]
+            if approved and q["minutes"] > MAX_ORDER_MINUTES:
+                # Replay a long approval until the explicit lease and order are recorded.
+                if not any(x.kind in ("order.created", "lab.order_rejected")
+                           for x in self.ledger.events(oid)):
+                    self._submit_final_eval(oid, q["order"], q["minutes"], charter,
+                                            approved=True, params=q.get("params"))
+                self.ledger.append("lab.rerun_answer", oid,
+                                   {"qid": q["qid"], "approved": True})
+                continue
             self.ledger.append("lab.rerun_answer", q["order_id"],
                                {"qid": q["qid"], "approved": approved})
             if approved:
@@ -1779,7 +1890,7 @@ class Lab:
             if confirm:
                 self._propose_charter(seq, charter, confirm)
 
-    def context(self, charter: Charter) -> str:
+    def context(self, charter: Charter, *, messages: list[Event] | None = None) -> str:
         elapsed = self._elapsed_hours()
         since = self._last_seq("pi.decision")
         lines = [
@@ -1813,9 +1924,13 @@ class Lab:
                       f"{r['answer']}{' (default taken: no reply in time)' if r['auto'] else ''}")
             text = e.payload.get("asked", e.payload["text"])
             lines.append(f"- {e.payload['qid']} [{e.payload['kind']}] {text[:300]} -> {answer}")
+        for event in self._events("maintenance.verified", "maintenance.failed", "maintenance.reloaded")[-5:]:
+            lines.append(f"- {event.kind} {event.payload['qid']}: "
+                         f"{event.payload.get('error') or event.payload.get('sha256')}")
         lines.append("## Messages from the user")
-        msgs = self._events("user.message")
-        lines += [f"- [{e.ts:%Y-%m-%d %H:%M} UTC]{' NEW' if e.seq > since else ''}"
+        msgs = self._events("user.message") if messages is None else messages
+        read_through = self._messages_read_through()
+        lines += [f"- [{e.ts:%Y-%m-%d %H:%M} UTC]{' NEW' if e.seq > read_through else ''}"
                   f"{' (urgent)' if e.payload.get('now') else ''} {e.payload['text'][:1500]}"
                   for e in msgs] or ["- (none)"]
         replies_out = self._events("pi.message")
@@ -1892,6 +2007,23 @@ class Lab:
                       *v.get("lines", []), *(f"- warning: {w}" for w in v.get("warnings", [])),
                       f"- the project's own deadline is {end:%Y-%m-%d %H:%M} UTC"]
         lines += remote_lab.remote_lines(self)
+        if offline.active(self):
+            lines.append("Exclusive cloud delegation active. Answer only, no new work. "
+                         "A pause stops admission after the current shard. Never power off.")
+        for event in self._events("offline.authorized", "offline.started", "offline.received",
+                                  "offline.finished", "offline.sync_error")[-12:]:
+            data = event.payload
+            if event.kind == "offline.authorized":
+                data = {"job": data["job"], "shards": [t["id"] for t in data["plan"]["tasks"]]}
+            if event.kind == "offline.received":
+                data = {"shard": data["shard"], "status": data["record"]["status"]}
+            if event.kind == "offline.finished" and data.get("local_replay"):
+                lines.append("For this handoff, dispatch a local engineer to run the listed "
+                             "accept commands once, compare each generated receipt against "
+                             f"results/offline-ledger/{data['job']}/receipts/<shard>.json "
+                             "before resuming experiments or pooling. Never install cloud "
+                             "receipts as local acceptance. Skip already verified replays.")
+            lines.append(f"- #{event.seq} {event.kind} {event.order_id}: {data}")
         reports = self.kernel.project.workspace / "reports"
         files = sorted(p.name for p in reports.iterdir()) if reports.is_dir() else []
         lines += ["## Files", f"workspace: {self.kernel.project.workspace}",

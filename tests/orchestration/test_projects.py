@@ -37,18 +37,23 @@ def _lab(tmp_path: Path, model: FakeModel) -> Lab:
 
 
 def test_intake_runs_step_by_step_and_survives_a_restart(tmp_path: Path) -> None:
-    lab = _lab(tmp_path, FakeModel())
+    model = FakeModel()
+    lab = _lab(tmp_path, model)
     assert lab.intake().state == "new"
     lab.submit_idea("write a world model paper")
     assert lab.intake().state == "asking" and lab.step() == "working"  # the loop asks
     view = lab.intake()
-    assert view.state == "answering" and [q.qid for q in view.open] == ["intake1-1-budget"]
+    assert view.state == "answering"
+    assert [q.qid for q in view.open] == ["intake1-1-budget", "intake1-2-compute_location"]
     assert lab.step() == "intake"  # waits for the user, no model call
     # A new Lab on the same ledger (a restarted process) sees the same state.
     again = Lab(lab.kernel, lab.agent, lab.notifier, lab.tiers, threaded=False)
     again.answer_intake("intake1-1-budget", "")  # empty: the default
+    assert again.intake().state == "answering"
+    again.answer_intake("intake1-2-compute_location", "Use my remote research cluster")
     assert again.intake().state == "drafting"
     assert again.advance_intake().state == "confirming"
+    assert "Use my remote research cluster" in model.prompts[-1]
     with pytest.raises(KeyError):
         again.answer_intake("intake1-1-budget", "$100")
     again.reject_charter("please aim lower")
@@ -67,7 +72,9 @@ def test_rejecting_without_feedback_asks_again(tmp_path: Path) -> None:
     charter = lab.start("idea", ask=lambda q: "", confirm=lambda c: True)
     assert charter is not None
     assert [q["qid"] for e in lab._events("intake.questions")
-            for q in e.payload["questions"]] == ["intake1-1-budget", "intake2-1-budget"]
+            for q in e.payload["questions"]] == [
+                  "intake1-1-budget", "intake1-2-compute_location",
+                  "intake2-1-budget", "intake2-2-compute_location"]
 
 
 @pytest.fixture
@@ -121,11 +128,17 @@ def test_p0_acceptance_api_model_from_idea_to_first_order(tmp_path: Path,
     with api_only.running():
         assert projects.create(root, "帮我完成一篇世界模型的论文")["state"] == "asking"
         view = projects.advance(root)
-        assert view["state"] == "answering" and len(view["questions"]) == 2
+        assert view["state"] == "answering" and len(view["questions"]) == 3
+        question_prompt = api_only.requests[0]["body"]["messages"][0]["content"]
+        assert "Local workstation inventory" in question_prompt
+        assert "no cloud or rented GPUs" not in question_prompt
         pending = projects.pending(root)
         assert pending["intake"]["state"] == "answering" and pending["questions"] == []
         projects.answer(root, "intake1-1-budget", "$10")
         projects.answer(root, "intake1-2-venue", "")
+        compute = view["questions"][2]
+        assert compute["key"] == "compute_location" and len(compute["options"]) == 4
+        projects.answer(root, compute["qid"], "Use the lab server")
         assert projects.advance(root)["state"] == "confirming"
         assert projects.confirm(root)["charter"]["title"] == CHARTER["title"]
         lab = projects.open_lab(root)

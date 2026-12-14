@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 Permission = Literal["small", "large", "approval"]
-ResultStatus = Literal["done", "failed", "needs_help", "limit_exceeded", "crashed"]
+ResultStatus = Literal["done", "failed", "needs_help", "limit_exceeded", "crashed", "wait_remote"]
 # Statuses the executor itself reports in its final structured message.
 REPORTED_STATUSES: tuple[ResultStatus, ...] = ("done", "failed", "needs_help")
 
@@ -127,6 +127,8 @@ class Attempt:
     timeout_seconds: float
     resume_session: str | None = None
     mcp_servers: Mapping[str, McpServer] = field(default_factory=dict)
+    # None unless the kernel can park this executor. Empty on the initial turn.
+    remote_wakeup: str | None = None
 
 
 class Executor(Protocol):

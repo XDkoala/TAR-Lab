@@ -8,8 +8,6 @@ from typing import Any
 
 from prompt_toolkit.utils import get_cwidth
 from rich.console import Group, RenderableType
-from rich.markdown import Markdown
-from rich.padding import Padding
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -19,6 +17,7 @@ from tar_lab.core.ledger import Event, OrderState
 from tar_lab.i18n import Terms, tr
 
 from .activity import Step
+from .scrollback import ChatMarkdown
 from .state import MAIN_AGENT, AgentView, ProjectView
 
 Fragments = list[tuple[str, str]]
@@ -93,8 +92,9 @@ def agent_lines(a: AgentView, tick: int, width: int, verbose: bool) -> Fragments
     head = f"{role(a.role)} · {a.id if a.id != MAIN_AGENT else ''}".rstrip(" ·")
     out: Fragments = [("class:accent", f" {spin} "), ("class:role", head),
                       ("class:dim", f" · {a.model}  ")]
-    out.append(("class:ok" if a.status in ("running", "thinking") else "class:warn",
-                STATUSES.get(a.status, a.status)))
+    status = (tr(f"云端运行 · 模型休眠 {a.waiting_job}", f"remote · model asleep {a.waiting_job}")
+              if a.waiting_job else STATUSES.get(a.status, a.status))
+    out.append(("class:ok" if a.status in ("running", "thinking") else "class:warn", status))
     if a.limit:
         frac = a.elapsed / a.limit
         out += [("class:dim", "  "),
@@ -127,14 +127,11 @@ def panel(view: ProjectView | None, tick: int, width: int, verbose: bool,
         for a in view.agents:
             out += agent_lines(a, tick, width, verbose)
         if view.unread and not any(a.id == MAIN_AGENT for a in view.agents):
-            busy = any(a.status == "running" for a in view.agents)
-            later = tr("（当前工单完成后读取）", " (read when the current order ends)")
-            out.append(("class:warn", tr(f" ✉ {view.unread} 条留言待主 Agent 处理",
-                                         f" ✉ {view.unread} message(s) for the main agent")
-                        + (later if busy else "") + "\n"))
+            out.append(("class:warn", tr(f" ✉ {view.unread} 条消息待主 Agent 读取\n",
+                                         f" ✉ {view.unread} unread message(s) for the main agent\n")))
     if flash:
         out.append(("class:warn", f" {flash}\n"))
-    out += [("class:rule", "─" * width + "\n"), ("class:accent bold", "› ")]
+    out.append(("class:rule", "─" * max(0, width)))
     return out
 
 
@@ -174,13 +171,12 @@ def toolbar(view: ProjectView | None, runner_alive: bool, width: int) -> Fragmen
 
 # ---- scrollback (Rich) -----------------------------------------------------------------
 
-def _sub(text: str, style: str = "grey62") -> Table:
-    """An indented ``⎿`` line whose wrapped lines stay under the text."""
-    t = Table.grid()
-    t.add_column(width=4, no_wrap=True)
-    t.add_column()
-    t.add_row(Text("  ⎿ ", style="grey50"), Text(text, style=style))
-    return t
+def _sub(text: str, style: str = "grey62") -> Text:
+    return Text.assemble(("  ⎿ ", "grey50"), (text, style))
+
+
+class QuestionPanel(Panel):
+    question_id: str
 
 
 def question_panel(qid: str, payload: Mapping[str, Any]) -> Panel:
@@ -195,8 +191,10 @@ def question_panel(qid: str, payload: Mapping[str, Any]) -> Panel:
                       style="grey62"))
     title = (tr("需要你审批", "Approval needed") if payload.get("kind") == "approval"
              else tr("主 Agent 提问", "Question from the main agent"))
-    return Panel(Group(*lines), title=f"{title} · {qid}", title_align="left",
-                 border_style="yellow")
+    panel = QuestionPanel(Group(*lines), title=f"{title} · {qid}", title_align="left",
+                          border_style="yellow")
+    panel.question_id = qid
+    return panel
 
 
 def feed_item(e: Event, orders: Mapping[str, OrderState]) -> RenderableType | None:
@@ -204,15 +202,23 @@ def feed_item(e: Event, orders: Mapping[str, OrderState]) -> RenderableType | No
     state = orders.get(oid)
     who = role(state.order.role if state else oid.rsplit("-", 1)[-1])
     stamp = Text(f"  {local(e.ts)}", style="grey50")
+    if e.kind == "offline.started":
+        return Text(tr(f"● 云端独立运行 · {p['shard']} · {p['job']}",
+                       f"● Running independently · {p['shard']} · {p['job']}"), "green") + stamp
+    if e.kind == "offline.received":
+        return _sub(tr("离线结果已回收", "Offline results synced") +
+                    f" · {p['shard']} · {p['record']['status']}")
+    if e.kind == "offline.finished":
+        return _sub(tr("离线队列结束", "Offline queue ended") + f" · {p['phase']}")
+    if e.kind == "offline.sync_error":
+        return _sub(tr("云端对账待重试", "Cloud sync pending retry") + f" · {p['error']}")
     if e.kind == "user.message":
         t = Text("› ", style="bold grey70")
         t.append(str(p.get("text", "")), style="bold")
-        if p.get("now"):
-            t.append(tr("  [紧急]", "  [urgent]"), style="yellow")
         return t + stamp
     if e.kind == "pi.message":
         return Group(Text(tr("● 主 Agent", "● Main agent"), style="bold cyan") + stamp,
-                     Padding(Markdown(str(p.get("text", "")), hyperlinks=False), (0, 0, 0, 2)))
+                     ChatMarkdown(str(p.get("text", ""))))
     if e.kind == "user.question":
         return question_panel(str(p["qid"]), p)
     if e.kind == "user.reply":
@@ -253,7 +259,7 @@ def feed_item(e: Event, orders: Mapping[str, OrderState]) -> RenderableType | No
         return Text(tr("● 项目已恢复", "● Project resumed"), style="bold green") + stamp
     if e.kind == "project.finished":
         return Group(Text(tr("● 项目完成", "● Project finished"), style="bold green") + stamp,
-                     Padding(Markdown(str(p.get("summary", "")), hyperlinks=False), (0, 0, 0, 2)))
+                     ChatMarkdown(str(p.get("summary", ""))))
     if e.kind == "undermind.degraded":
         reason = DEGRADED.get(str(p.get("reason")), str(p.get("reason")))
         return Group(Text(tr(f"● Undermind {reason}，已改用 OpenAlex / Semantic Scholar / arXiv",

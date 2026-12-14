@@ -1,8 +1,12 @@
 import io
 import json
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -139,7 +143,7 @@ def test_panel_and_toolbar_render(project: Path) -> None:
     view = state.snapshot()
     text = "".join(t for _, t in render.panel(view, 0, 80, verbose=True))
     assert "工程师 · o5-1-engineer" in text and "python code/run.py" in text
-    assert "1 条留言" in text and text.endswith("› ")
+    assert "1 条消息" in text
     bar = "".join(t for _, t in render.toolbar(view, runner_alive=False, width=80))
     assert "等待你审批" in bar and "/run" in bar and "$20" in bar
     state.close()
@@ -189,6 +193,34 @@ def session(project: Path) -> Iterator[tuple[Tui, FakeLab, Any, io.StringIO]]:
     state.close()
 
 
+def test_history_writes_logical_lines_at_any_width(
+        session: tuple[Tui, FakeLab, Any, io.StringIO]) -> None:
+    tui, lab, _, out = session
+    paragraph = "复核 **配对任务** 和 `run.py` " + "中文内容 " * 9 + "结束"
+    plain = paragraph.replace("**", "").replace("`", "")
+    # Explicit paragraph breaks, list markers and code indentation belong to the transcript.
+    message = f"{paragraph}\n\n- {paragraph}\n\n> {paragraph}\n\n```py\n    x = 42\n```"
+    events = [lab.ledger.append("pi.message", None, {"text": message}),
+              lab.ledger.append("user.message", None, {"text": plain}),
+              lab.ledger.append("order.finished", "o5-1-engineer", {
+                  "result": {"status": "done", "summary": plain}})]
+    orders = lab.ledger.orders()
+    transcripts = []
+    for width in (120, 26, 120):
+        tui.console.width = width
+        out.seek(0)
+        out.truncate()
+        for event in events:
+            item = render.feed_item(event, orders)
+            assert item is not None
+            tui.emit(item)
+        transcripts.append(out.getvalue())
+    assert transcripts[0] == transcripts[1] == transcripts[2]
+    assert transcripts[0].count(plain) == 5
+    assert f"{plain}\n\n" in transcripts[0]
+    assert f" • {plain}" in transcripts[0] and "    x = 42" in transcripts[0]
+
+
 def _drive(tui: Tui, pipe: Any, *keys: str) -> None:
     def feed() -> None:
         for k in keys:
@@ -200,16 +232,158 @@ def _drive(tui: Tui, pipe: Any, *keys: str) -> None:
     t.join(5)
 
 
-def test_chat_urgent_and_commands(session: tuple[Tui, FakeLab, Any, io.StringIO]) -> None:
+def test_transcript_scroll_and_resize() -> None:
+    from rich.text import Text
+
+    from tar_lab.tui.transcript import Transcript
+
+    history = Transcript()
+    history.items.extend(Text(f"消息 {i}") for i in range(8))
+
+    def visible(width: int = 24) -> list[str]:
+        content = history.create_content(width, 3)
+        return ["".join(text for _, text, *_ in content.get_line(i))
+                for i in range(content.line_count)]
+
+    assert visible() == ["消息 5", "消息 6", "消息 7"]
+    history.scroll(2)
+    history.items.append(Text("后来收到的消息"))
+    assert visible() == ["消息 3", "消息 4", "消息 5"]
+    history.scroll(-2)
+    assert visible()[-1] == "后来收到的消息"
+    assert visible(6)[-1] != "后来收到的消息"
+    assert visible()[-1] == "后来收到的消息"
+    history.clear()
+    assert visible() == [""]
+    history.scroll(3)
+    assert visible() == [""]
+    history.items.append(Text("第一条消息"))
+    assert visible() == ["第一条消息"]
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a tmux pseudo-terminal")
+def test_resizing_a_running_order_does_not_leave_live_rows(project: Path) -> None:
+    # Exercise terminal reflow and SIGWINCH while an actual prompt is being redrawn.
+    command = (
+        "from pathlib import Path; from rich.console import Console; "
+        "from tar_lab.tui.app import Tui; from tar_lab.tui.state import ProjectState; "
+        "from tar_lab.tui import app, keyboard; "
+        "app.copy_text = lambda text: bool((Path(sys.argv[1])/'test.clip').write_text(text)); "
+        "keyboard.paste_text = lambda: (Path(sys.argv[1])/'test.clip').read_text(); "
+        "keyboard._shift_for_legacy_z = lambda: False; "
+        "import sys; state = ProjectState(Path(sys.argv[1]), {}, 'test'); "
+        "Tui(state, lambda: None, Console(), gpu=lambda: None, runners=lambda _: []).run()"
+    )
+    with tempfile.TemporaryDirectory(prefix="tar-tui-") as d:
+        def tmux(*args: str) -> str:
+            return subprocess.check_output(["tmux", "-S", f"{d}/tmux", "-f", "/dev/null", *args],
+                                           text=True, timeout=5)
+
+        def wait_for(check: Callable[[str], bool]) -> str:
+            deadline = time.monotonic() + 8
+            while True:
+                screen = tmux("capture-pane", "-p", "-S", "-", "-t", "chat")
+                if check(screen):
+                    return screen
+                assert time.monotonic() < deadline, screen
+                time.sleep(.05)
+
+        tmux("new-session", "-d", "-s", "chat", "-x", "132", "-y", "42", "env",
+             "TERM=xterm-256color", f"XDG_STATE_HOME={d}", sys.executable, "-c", command,
+             str(project))
+        try:
+            wait_for(lambda screen: "o5-1-engineer" in screen and
+                     "python code/run.py" in screen)
+            tmux("send-keys", "-t", "chat", "-l", "draftABC")
+            ledger = Ledger(project / "ledger.sqlite")
+            message = "窄屏时收到这段话，拉宽后应当重新排版。" * 2
+            for width in (*range(132, 28, -3), *range(30, 133, 3)):
+                tmux("resize-window", "-t", "chat", "-x", str(width), "-y", "42")
+                if width == 30 and not any(e.kind == "pi.message" for e in ledger.events()):
+                    ledger.append("pi.message", None, {"text": message})
+                    wait_for(lambda text: "窄屏时收到" in text)
+                time.sleep(.02)
+            screen = wait_for(lambda text: "draftABC" in text and message in text)
+            assert screen.count("python code/run.py") == 1
+            ledger.append("order.finished", "o5-1-engineer",
+                          {"result": WorkResult("done", "resize-test-done").to_dict()})
+            ledger.close()
+            screen = wait_for(lambda text: "resize-test-done" in text)
+            assert "python code/run.py" not in screen
+            assert screen.count("draftABC") == 1
+            # The exact SGR mouse sequences sent by a terminal. The fake
+            # clipboard above never accesses the user's desktop.
+            lines = tmux("capture-pane", "-p", "-t", "chat").splitlines()
+            y = next(i for i, s in enumerate(lines, 1) if "resize-test-done" in s)
+            x = lines[y - 1].index("resize-test-done") + 1
+            drag = f"\x1b[<0;{x};{y}M\x1b[<32;{x+5};{y}M\x1b[<0;{x+5};{y}m"
+            tmux("send-keys", "-t", "chat", "-l", drag)
+            wait_for(lambda text: "Ctrl+C 复制" in text and "取消选择" in text)
+            tmux("send-keys", "-t", "chat", "Escape")
+            wait_for(lambda text: "取消选择" not in text)
+            assert not (project / "test.clip").exists()
+            tmux("send-keys", "-t", "chat", "-l", drag)
+            wait_for(lambda text: "取消选择" in text)
+            tmux("send-keys", "-t", "chat", "C-c")
+            wait_for(lambda text: "已复制到剪贴板" in text and "draftABC" in text)
+            assert (project / "test.clip").read_text() == "resize"
+            tmux("send-keys", "-t", "chat", "C-v")
+            wait_for(lambda text: "draftABCresize" in text)
+            tmux("send-keys", "-t", "chat", "C-z")
+            wait_for(lambda text: "draftABC" in text and "draftABCresize" not in text)
+            # A mouse motion in the gap must not invalidate redo.
+            tmux("send-keys", "-t", "chat", "-l", "\x1b[<35;5;3M\x1b[122;6u")
+            wait_for(lambda text: "draftABCresize" in text)
+            tmux("send-keys", "-t", "chat", "C-z")
+            wait_for(lambda text: "draftABC" in text and "draftABCresize" not in text)
+            for width in (50, 132):
+                tmux("send-keys", "-t", "chat", "C-a")
+                tmux("resize-window", "-t", "chat", "-x", str(width), "-y", "24")
+                screen = wait_for(lambda text: "自定义回答" in text and "Esc" in text
+                                   and "resize-test-done" in text and "draftABC" not in text)
+                assert screen.count("批准候选 A？") == 1
+                assert tmux("display-message", "-p", "-t", "chat",
+                            "#{alternate_on}").strip() == "1"
+                tmux("send-keys", "-t", "chat", "3", "Enter", "draftReply")
+                wait_for(lambda text: "你的回答" in text and "draftReply" in text)
+                tmux("send-keys", "-t", "chat", "C-a")
+                screen = wait_for(lambda text: "draftABC" in text and "自定义回答" not in text)
+                assert "draftReply" not in screen
+        finally:
+            tmux("kill-server")
+
+
+def test_chat_escape_preserves_draft_and_never_sends(session: tuple[Tui, FakeLab, Any, io.StringIO]) -> None:
     tui, lab, pipe, out = session
-    _drive(tui, pipe, "换成 MiniGrid\r", "马上停下!\r", "先看日志", "\x1b", "/pause\r",
-           "/nope\r", "/quit\r")
-    assert lab.calls == [("say", ("换成 MiniGrid", False)), ("say", ("马上停下", True)),
-                         ("say", ("先看日志", True)), ("pause", None)]
+    _drive(tui, pipe, "\x1b", "换成 MiniGrid\r", "马上停下!\r", "先看日志", "\x1b",
+           "再决定\r", "/pause\r", "/nope\r", "/help\r", "/quit\r")
+    assert lab.calls == [("say", ("换成 MiniGrid", True)), ("say", ("马上停下!", True)),
+                         ("say", ("先看日志再决定", True)), ("pause", None)]
     text = out.getvalue()
     assert "TAR-Lab" in text and "需要你审批 · q9-1" in text  # header and history
-    assert "› 先看日志  [紧急]" in text  # echoed from the ledger, not from the input line
+    assert "› 先看日志再决定" in text
+    assert "紧急" not in text and "Enter / Esc" not in text and not tui.flash
+    assert "取消操作或关闭菜单" in text
     assert "未知命令 /nope" in text
+
+
+def test_escape_cancels_dialogs(session: tuple[Tui, FakeLab, Any, io.StringIO]) -> None:
+    tui, lab, pipe, _ = session
+    _drive(tui, pipe, "\x01", "\x1b", "/stop\r", "\x1b", "/quit\r")
+    assert not lab.calls
+    assert tui.view is not None and "q9-1" in tui.view.questions
+
+
+@pytest.mark.parametrize(("shift", "ctrl"), [
+    ("\x1b[13;2u", "\x1b[13;5u"), ("\x1b[27;2;13~", "\x1b[27;5;13~"),
+])
+def test_modified_enter_in_chat(session: tuple[Tui, FakeLab, Any, io.StringIO],
+                                shift: str, ctrl: str) -> None:
+    tui, lab, pipe, _ = session
+    _drive(tui, pipe, "甲乙", "\x1b[D", shift, "中", ctrl, ctrl,
+           "直接!\r", "/note 稍后!\r", "/quit\r")
+    assert lab.calls == [("say", ("甲\n中乙", False)), ("say", ("直接!", True)),
+                         ("say", ("稍后!", False))]
 
 
 def test_ctrl_a_answers_the_open_approval(session: tuple[Tui, FakeLab, Any, io.StringIO]
@@ -218,6 +392,85 @@ def test_ctrl_a_answers_the_open_approval(session: tuple[Tui, FakeLab, Any, io.S
     _drive(tui, pipe, "\x01", "\r", "/quit\r")  # Ctrl+A, then Enter on the first option
     assert lab.calls == [("reply", ("q9-1", "批准"))]
     assert "你已回答 q9-1：批准" in out.getvalue()
+
+
+@pytest.mark.parametrize("redo", ["\x19", "\x1b[122;6u", "\x1b[27;6;90~"])
+def test_paste_undo_redo(session: tuple[Tui, FakeLab, Any, io.StringIO],
+                         monkeypatch: pytest.MonkeyPatch, redo: str) -> None:
+    from tar_lab.tui import keyboard
+
+    tui, lab, pipe, _ = session
+    monkeypatch.setattr(keyboard, "paste_text", lambda: "第一行\r\n/quit\r第三行")
+    monkeypatch.setattr(keyboard, "_shift_for_legacy_z", lambda: False)
+    _drive(tui, pipe, "甲乙\x1b[D\x16\x1a\r", "甲乙\x1b[D\x16\x1a", redo + "\r",
+           "a\x16\x1a新\x19\r", "/quit\r")
+    assert lab.calls == [("say", ("甲乙", True)),
+                         ("say", ("甲第一行\n/quit\n第三行乙", True)),
+                         ("say", ("a新", True))]
+
+
+def test_legacy_redo_and_independent_answer_editing(
+        session: tuple[Tui, FakeLab, Any, io.StringIO], monkeypatch: pytest.MonkeyPatch) -> None:
+    from tar_lab.tui import keyboard
+
+    tui, lab, pipe, _ = session
+    shifts = iter([False, False, True, True])
+    monkeypatch.setattr(keyboard, "_shift_for_legacy_z", lambda: next(shifts))
+    monkeypatch.setattr(keyboard, "paste_text", lambda: "回答\n第二行")
+    _drive(tui, pipe, "草稿\x1a", "\x01", "3\r\x16\x1a\x1a\r", "\x1a\r", "/quit\r")
+    assert lab.calls == [("reply", ("q9-1", "回答\n第二行")), ("say", ("草稿", True))]
+
+
+def test_bracketed_paste_and_missing_clipboard(
+        session: tuple[Tui, FakeLab, Any, io.StringIO], monkeypatch: pytest.MonkeyPatch) -> None:
+    from tar_lab.tui import keyboard
+
+    tui, lab, pipe, _ = session
+    monkeypatch.setattr(keyboard, "paste_text", lambda: None)
+    _drive(tui, pipe, "输入\x1b[200~多行\r\n粘贴\x1b[201~", "\x1b[122;5u\x16\x19\r", "/quit\r")
+    assert lab.calls == [("say", ("输入多行\n粘贴", True))]
+
+
+def test_inline_answer_preserves_chat_and_cursor(session: tuple[Tui, FakeLab, Any, io.StringIO]
+                                                ) -> None:
+    tui, lab, pipe, out = session
+    _drive(tui, pipe, "甲乙\x1b[D", "\x01", "3\r", "第一行\x1b[13;2u第二行\r",
+           "中\r", "/quit\r")
+    assert lab.calls == [("reply", ("q9-1", "第一行\n第二行")), ("say", ("甲中乙", True))]
+    assert out.getvalue().count("批准候选 A？") == 1
+
+
+def test_approve_command_discuss_and_switch(session: tuple[Tui, FakeLab, Any, io.StringIO]
+                                           ) -> None:
+    tui, lab, pipe, _ = session
+    lab.ledger.append("user.question", None, {**QUESTION, "qid": "q9-2", "text": "第二个？"})
+    _drive(tui, pipe, "/approve q9-2\r", "4\r", "有备选吗？\r",
+           "\x01", "\t", "\x1b[B\r", "/quit\r")
+    assert lab.calls == [("say", ("[q9-2] 有备选吗？", True)), ("reply", ("q9-2", "暂不批准"))]
+    assert tui.view and list(tui.view.questions) == ["q9-1"]
+
+
+def test_answer_layout_pages_long_questions_and_reflows() -> None:
+    from prompt_toolkit.utils import get_cwidth
+
+    from tar_lab.tui.answers import Answers
+
+    panel = Answers()
+    panel.questions = {"q9-1": {**QUESTION, "text": "开始 " + "路径/test/" * 30 + " 结束"}}
+    panel.select("q9-1")
+
+    def draw(width: int, rows: int) -> str:
+        text = "".join(t for _, t, *_ in panel.render(width, rows))
+        assert max(map(get_cwidth, text.splitlines())) <= width
+        assert len(text.splitlines()) <= rows
+        assert "批准" in text and "Esc" in text
+        return text
+
+    assert "PgUp/Dn" in draw(38, 14)
+    panel.offset = 999
+    assert "结束" in draw(38, 14)
+    wide = draw(132, 32)
+    assert "开始" in wide and "结束" in wide and "PgUp/Dn" not in wide
 
 
 def test_completion_lists_commands_and_files(session: tuple[Tui, FakeLab, Any, io.StringIO]

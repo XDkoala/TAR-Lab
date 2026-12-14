@@ -35,6 +35,11 @@ class Event:
     payload: dict[str, Any]
 
 
+def messages_read_through(decision: Event) -> int:
+    """Last user message included in the decision prompt (older ledgers used its seq)."""
+    return int(decision.payload.get("messages_read_through", decision.seq))
+
+
 @dataclass
 class OrderState:
     order: WorkOrder
@@ -47,6 +52,8 @@ class OrderState:
     snapshot: str | None = None
     result: WorkResult | None = None
     started_at: datetime | None = None
+    waiting_job: str = ""
+    remote_turn: int = 0
 
     @property
     def usage(self) -> Usage:
@@ -107,8 +114,17 @@ def _apply(state: OrderState, ev: Event) -> None:
     if ev.kind == "order.started":
         state.status, state.attempts, state.started_at = "running", p["attempt"], ev.ts
         state.snapshot, state.pgid = p.get("snapshot"), None
+        state.remote_turn = 0
     elif ev.kind == "order.process":
         state.pgid = p["pgid"]
+    elif ev.kind == "remote.waiting":
+        # Codex has exited. Never signal its potentially recycled process group.
+        state.pgid = None
+        state.waiting_job = p["job_id"]
+    elif ev.kind == "remote.woke":
+        state.waiting_job = ""
+    elif ev.kind == "remote.resuming":
+        state.remote_turn = p["turn"]
     elif ev.kind == "order.reassigned":
         state.order = replace(state.order, executor=p["to"])
         state.session_id = None
@@ -131,6 +147,7 @@ def _apply(state: OrderState, ev: Event) -> None:
         if state.session_id is not None:
             state.usage_by_session[state.session_id] = result.usage
     elif ev.kind == "order.cancelled":
+        state.waiting_job = ""
         if state.started_at is not None:
             state.used_seconds += (ev.ts - state.started_at).total_seconds()
             state.started_at = None

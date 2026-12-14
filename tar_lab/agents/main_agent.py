@@ -11,6 +11,7 @@ from typing import Any, Protocol
 from tar_lab.core.autonomy import STAGES
 from tar_lab.core.charter import APPROVAL_POINTS, CHARTER_SCHEMA, Charter, Entry
 from tar_lab.core.workorder import Usage
+from tar_lab.i18n import tr
 from tar_lab.memory.store import KINDS as MEMORY_KINDS
 
 from .roles import ROLES
@@ -37,7 +38,7 @@ ORDER_SCHEMA = _obj({
     "role": {"type": "string", "enum": sorted(ROLES)},
     "goal": _STR, "deliverables": _STRS, "acceptance": _STR,
     "minutes": {"type": "number"}, "inputs": _STRS,
-    "kind": {"type": "string", "enum": ["work", "engine", "final_eval"]},
+    "kind": {"type": "string", "enum": ["work", "engine", "final_eval", "offline"]},
     "task_dir": _STR,
     "review": {"type": "string", "enum": ["none", *REVIEW_KINDS]},
     "stage": {"type": "string", "enum": list(STAGES)},
@@ -46,7 +47,7 @@ ORDER_SCHEMA = _obj({
 # Approvals carry the decision material the user needs (requirements §6); plain questions
 # leave those fields empty.
 MATERIALS = ("evidence", "risks", "recommendation", "objections")
-ASK_SCHEMA = _obj({"kind": {"type": "string", "enum": ["question", "approval"]},
+ASK_SCHEMA = _obj({"kind": {"type": "string", "enum": ["question", "approval", "platform_patch"]},
                    "point": {"type": "string", "enum": ["none", *APPROVAL_POINTS]},
                    "text": _STR, "options": _STRS, "default": _STR,
                    **{m: _STR for m in MATERIALS}})
@@ -84,6 +85,12 @@ the work yourself: you plan, dispatch work orders to specialist roles, review th
 and decide what happens next. You are woken only when something needs your judgement.
 
 Rules:
+- For a necessary platform source fix, have an engineer prepare a unified diff and test it
+  on an isolated copy. To install it, ask_user with kind "platform_patch", point "none",
+  evidence equal to its workspace-relative patch path, and text explaining the scope,
+  tests, risks and rollback. The platform binds the reviewed files to the approval and
+  installs and verifies them after an explicit user reply. Inspect the maintenance result;
+  ordinary work orders must stay in the workspace. Coordinate any reload separately.
 - Default research skeleton: survey -> candidate topics -> topic review -> experiment design
   -> experiments (baseline, method, ablations) -> analysis -> paper -> final review. You may
   go back (e.g. the topic turns out to be taken), skip steps the user already settled, or
@@ -183,8 +190,22 @@ Rules:
   than this machine has; everything else takes "local". The platform asks the user to start
   the machine if it is off (the order waits for that), counts its hours as spend and stops
   it when idle, so batch the remote work into few orders and say in each how long the runs
-  take. The order works on the machine through the `remote` tools and must pull its results
+  take. Group independent development runs with the same setup in one order using
+  remote_job_queue when their combined worst-case time plus collection fits the lease,
+  budget and order. Never batch across approval gates or sealed evaluations. Do not
+  dispatch progress watchers. The order uses the `remote` tools and must pull its results
   back before finishing.
+- When the user needs the local computer offline, use autonomous offline dispatch for
+  pre-staged development batches. No maintainer, new approval or user handoff is needed
+  within an approved autonomous experiment and open always-on lease. After existing orders
+  are collected, issue ONE order: kind offline, role engineer, compute remote, stage
+  experiment, task_dir the workspace-relative results/.../dispatch_plan.json, inputs ONLY
+  the ordered remaining shard IDs, minutes 90 per shard. The platform checks the plan,
+  reserves the remaining lease, launches detached, reconciles receipts on reconnect and
+  stops admitting work before the deadline. No final evaluation or machine power actions.
+  If no plan exists, have an engineer stage a validated development plan first. Wait for
+  a verified offline.started event before saying the local PC can shut down. Never claim
+  a launch based on intent. Do not dispatch local duplicates.
 - Sealed final evaluation: the plan fixes, before development starts, a held-out split or
   seeds and a protocol that development never touches. When the candidate methods are
   frozen, an engineer writes `eval/final/protocol.md`, the script and `eval/final/frozen.txt`
@@ -293,7 +314,10 @@ A user just started a project with this request:
 {idea}
 </request>
 
-Ask at most 4 intake questions, only the ones whose answers change the plan the most
+The platform separately asks the user where experiments may run (key: compute_location).
+Local hardware describes this workstation. Do not assume local-only execution, a particular
+remote host, or permission to spend on a rental. Leave the compute location question to
+the platform. Ask at most 3 other intake questions, only those that most affect the plan
 (typically: budget tier, deadline, who picks the topic, target venue, hard constraints such
 as GPU memory or required simulators). Skip anything the request already answers. Every
 question needs a default the user can accept by pressing Enter: `default` must repeat the
@@ -307,12 +331,25 @@ with one or two sentences on what it found (what failed and why, what can be reu
 the user hears it before deciding."""
         data, usage = self.model.ask(prompt, INTAKE_SCHEMA, cwd=self.root, log_dir=log_dir)
         questions = []
-        for q in data["questions"][:4]:
+        for q in data["questions"]:
+            if q["key"] == "compute_location":
+                continue
             options = tuple(q["options"])
             default = q["default"].strip()
             if options and default not in options:
                 default = options[0]  # models sometimes leave the default blank
             questions.append(Question(q["key"], q["text"], options, default))
+            if len(questions) == 3:
+                break
+        defer = tr("按需求中已说明的安排；未指定的留到实验设计时确认",
+                   "Use the stated requirements; decide unspecified resources at experiment design")
+        questions.append(Question(
+            "compute_location", tr("如果需要运行实验，你希望在哪里运行？",
+                                   "Where should experiments run, if needed?"),
+            (defer, tr("仅使用本机", "Local machine only"),
+             tr("使用远程或云服务器", "Use a remote or cloud server"),
+             tr("本机和远程服务器配合使用", "Use local and remote machines together")),
+            defer))
         return questions, usage
 
     def draft_charter(self, idea: str, answers: Sequence[tuple[Question, str]],
@@ -330,8 +367,12 @@ Intake answers:
 {qa}
 
 Fill every field. `budget_usd` (US dollars) and `deadline_hours` are hard limits taken from
-the answers. `constraints` lists only the user's research constraints (hardware, data,
-environments, must-use or must-avoid methods), not your own working rules. `approval_points` lists
+the answers. Record the user's stated execution location in `constraints` and use it in
+feasibility estimates. If the user defers, keep it open. A local hardware probe does not
+impose a local-only restriction; choosing remote compute does not name a host, establish
+that it is provisioned, or authorize starting a paid instance. `constraints` lists only
+the user's research constraints (hardware, data, environments, must-use or must-avoid
+methods), not your own working rules. `approval_points` lists
 where the user must confirm (use only what the user asked for; if unsure, just "topic").
 `risk_notes` states plainly, in the user's language, what this budget and deadline make
 unlikely, and anything in the request that is unrealistic. `on_timeout` is what happens when

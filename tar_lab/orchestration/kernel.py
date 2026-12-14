@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from tar_lab.core.compute import open_leases
 from tar_lab.core.ledger import Ledger, OrderState
 from tar_lab.core.workorder import (
     Attempt,
@@ -305,13 +306,26 @@ class Kernel:
                       and executor.supports_resume else None)
             number = state.attempts + 1
             snapshot, excluded = self._snapshot(order.id, number)
+            if lease_id := order.params.get("sealed_lease"):
+                ends = datetime.fromisoformat(order.params["sealed_deadline"])
+                active = any(p["lease"]["id"] == lease_id for p in open_leases(self.ledger.events()))
+                if not active or (ends - self.clock()).total_seconds() < remaining:
+                    self._finish(oid, WorkResult(
+                        "limit_exceeded", "Full remaining wall time does not fit the sealed lease "
+                        "and deadline."))
+                    return
             self.ledger.append("order.started", order.id, {
                 "attempt": number, "snapshot": snapshot, "snapshot_excluded": excluded,
                 "resume_session": resume, "timeout": round(remaining, 1)})
             attempt = Attempt(order, number, self.project.workspace,
                               self.project.attempt_dir(order.id, number), remaining, resume,
                               self.mcp_for(order))
-            result = executor.run(attempt, emit)
+            if ("remote" in attempt.mcp_servers and order.params.get("remote")
+                    and getattr(executor, "supports_remote_wait", False)):
+                from .remote_wait import run_remote
+                result = run_remote(self.ledger, executor, attempt, emit)
+            else:
+                result = executor.run(attempt, emit)
             if (cancel_reason := self._cancel_requested(order.id, number)) is not None:
                 self.ledger.append("order.cancelled", order.id,
                                    {"reason": cancel_reason, "result": result.to_dict()})

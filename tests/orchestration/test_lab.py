@@ -141,7 +141,7 @@ def test_full_cycle_with_approval(tmp_path: Path) -> None:
     lab.reply(qid, "B")
     assert lab.step() == "finished"
     assert "-> B" in model.prompts[-1] and "survey ok" in model.prompts[-1]
-    assert lab.ledger.orders()["o7-1-researcher"].status == "done"
+    assert lab.ledger.orders()["o8-1-researcher"].status == "done"
 
 
 def test_last_decision_is_reapplied_after_crash(tmp_path: Path) -> None:
@@ -151,8 +151,8 @@ def test_last_decision_is_reapplied_after_crash(tmp_path: Path) -> None:
     lab.ledger.append("pi.decision", None, {"decision": decision([order()], [APPROVAL]),
                                             "usage": {}})
     assert lab.step() == "working"
-    assert list(lab.ledger.orders()) == ["o7-1-researcher"] and list(lab.questions()) == ["q7-1"]
-    assert lab.ledger.orders()["o7-1-researcher"].status == "done"
+    assert list(lab.ledger.orders()) == ["o8-1-researcher"] and list(lab.questions()) == ["q8-1"]
+    assert lab.ledger.orders()["o8-1-researcher"].status == "done"
     lab._apply(lab._events("pi.decision")[-1], lab.charter())  # type: ignore[arg-type]
     assert len(lab._events("user.question")) == 1  # nothing duplicated
 
@@ -165,11 +165,11 @@ def test_reminders_then_default_on_timeout(tmp_path: Path) -> None:
     clock.offset = timedelta(hours=1.5)
     assert lab.step() == "waiting"
     assert lab.step() == "waiting"  # one reminder per threshold
-    assert sent.count("Reminder: q7-1 is waiting for you") == 1
+    assert sent.count("Reminder: q8-1 is waiting for you") == 1
     clock.offset = timedelta(hours=80)
     assert lab.step() == "finished"
     reply = lab._events("user.reply")[0].payload
-    assert reply == {"qid": "q7-1", "answer": "A", "auto": True}
+    assert reply == {"qid": "q8-1", "answer": "A", "auto": True}
 
 
 def test_timeout_can_suspend_and_resume(tmp_path: Path) -> None:
@@ -182,7 +182,7 @@ def test_timeout_can_suspend_and_resume(tmp_path: Path) -> None:
     clock.offset = timedelta(hours=80)
     assert lab.step() == "suspended" and lab.step() == "suspended"
     lab.resume()
-    lab.reply("q8-1", "B")
+    lab.reply("q9-1", "B")
     assert lab.step() == "finished"
 
 
@@ -192,7 +192,7 @@ def test_failed_order_preempts_queue(tmp_path: Path) -> None:
     lab.step()
     lab.step()  # engineer fails
     assert lab.step() == "finished"  # main agent woken before the writer runs
-    assert lab.ledger.orders()["o7-2-writer"].status == "pending"
+    assert lab.ledger.orders()["o8-2-writer"].status == "pending"
     assert "oom" in model.prompts[-1]
 
 
@@ -222,7 +222,7 @@ def test_deadline_rejects_new_orders(tmp_path: Path) -> None:
 def test_order_minutes_capped_and_mapped_to_tier_executor(tmp_path: Path) -> None:
     lab, _ = make_lab(tmp_path, FakeModel([decision([order(minutes=500)])]))
     lab.step()
-    state = lab.ledger.orders()["o7-1-researcher"]
+    state = lab.ledger.orders()["o8-1-researcher"]
     assert state.order.limits.wall_seconds == 90 * 60 and state.order.executor == "fake"
 
 
@@ -291,10 +291,29 @@ def test_message_waits_for_running_order_by_default(tmp_path: Path) -> None:
     assert "Message from the main agent: Tiny world model" in sent
 
 
+def test_message_arriving_during_decision_is_read_on_next_wake(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = FakeModel([decision(finish=True), decision(message="noted")])
+    lab, _ = make_lab(tmp_path, model)
+    ask = model.ask
+
+    def with_message(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], Usage]:
+        lab.say("new direction", now=True)
+        return ask(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(model, "ask", with_message)
+        lab.step()
+    assert "new direction" not in model.prompts[-1]
+    assert lab.step() == "working"
+    assert "NEW (urgent) new direction" in model.prompts[-1]
+    assert not lab._urgent_message()
+
+
 def test_urgent_message_wakes_agent_which_cancels_running_order(tmp_path: Path) -> None:
     ex = BlockingExecutor()
     model = FakeModel([decision([order("engineer")]),
-                       decision(message="stopping it", cancel=["o7-1-engineer"]),
+                       decision(message="stopping it", cancel=["o8-1-engineer"]),
                        decision(finish=True)])
     lab, _ = make_lab(tmp_path, model, executor=ex, threaded=True)
     lab.step()
@@ -302,7 +321,7 @@ def test_urgent_message_wakes_agent_which_cancels_running_order(tmp_path: Path) 
     assert ex.started.wait(5)
     lab.say("stop that run, wrong env", now=True)
     drive(lab, lambda: lab.status() == "finished")
-    state = lab.ledger.orders()["o7-1-engineer"]
+    state = lab.ledger.orders()["o8-1-engineer"]
     assert state.status == "cancelled" and "stop that run" in model.prompts[3]
     assert [e.payload["text"] for e in lab._events("pi.message")] == ["stopping it"]
 
@@ -314,9 +333,9 @@ def test_stop_cancels_running_order_and_suspends(tmp_path: Path) -> None:
     lab.step()
     lab.step()
     assert ex.started.wait(5)
-    assert lab.stop() == ["o7-1-engineer"]
+    assert lab.stop() == ["o8-1-engineer"]
     drive(lab, lambda: lab.status() == "suspended")
-    assert lab.ledger.orders()["o7-1-engineer"].status == "cancelled"
+    assert lab.ledger.orders()["o8-1-engineer"].status == "cancelled"
 
 
 def test_pause_after_current_order(tmp_path: Path) -> None:
@@ -326,7 +345,7 @@ def test_pause_after_current_order(tmp_path: Path) -> None:
     lab.step()  # first order runs
     lab.pause()
     assert lab.step() == "suspended"
-    assert lab.ledger.orders()["o7-2-writer"].status == "pending"
+    assert lab.ledger.orders()["o8-2-writer"].status == "pending"
 
 
 def test_charter_change_applied_once_with_validation(tmp_path: Path) -> None:
@@ -465,7 +484,7 @@ def test_budget_warns_holds_orders_and_is_raised_by_the_users_answer(tmp_path: P
     assert lab.step() == "working"  # the budget events wake the main agent
     assert [e.payload["level"] for e in lab._events("lab.budget")] == ["warn", "exhausted"]
     assert "Budget used up" in model.prompts[-1] and "of the $30 budget" in model.prompts[-1]
-    assert lab.step() == "waiting" and lab.ledger.orders()["o7-3-researcher"].status == "pending"
+    assert lab.step() == "waiting" and lab.ledger.orders()["o8-3-researcher"].status == "pending"
     [(qid, q)] = lab.questions().items()
     assert qid.endswith("-budget") and q.payload["default"] == "不追加，用现有结果收尾"
     assert any(s.startswith("Budget used up") for s in sent)
@@ -474,7 +493,7 @@ def test_budget_warns_holds_orders_and_is_raised_by_the_users_answer(tmp_path: P
     lab.step()
     charter = lab.charter()
     assert charter is not None and charter.budget_usd == 45
-    assert lab.ledger.orders()["o7-3-researcher"].status == "done"  # released and run
+    assert lab.ledger.orders()["o8-3-researcher"].status == "done"  # released and run
 
 
 def test_declining_more_budget_keeps_orders_held(tmp_path: Path) -> None:
@@ -490,7 +509,7 @@ def test_declining_more_budget_keeps_orders_held(tmp_path: Path) -> None:
     lab.step()
     charter = lab.charter()
     assert charter is not None and charter.budget_usd == 30
-    assert lab.ledger.orders()["o7-2-researcher"].status == "pending"
+    assert lab.ledger.orders()["o8-2-researcher"].status == "pending"
 
 
 @dataclass
@@ -523,7 +542,7 @@ def test_orders_run_in_parallel_but_gpu_orders_one_at_a_time(tmp_path: Path) -> 
     lab.step()
     drive(lab, lambda: len(ex.active) == 3)
     time.sleep(0.2)
-    assert ex.active == {"o7-1-engineer", "o7-3-researcher", "o7-4-designer"}  # cap 3, 1 GPU
+    assert ex.active == {"o8-1-engineer", "o8-3-researcher", "o8-4-designer"}  # cap 3, 1 GPU
     ex.release.set()
     drive(lab, lambda: all(s.status == "done" for s in lab.ledger.orders().values()))
     assert all(sum(o.endswith("engineer") for o in seen) <= 1 for seen in ex.peak)

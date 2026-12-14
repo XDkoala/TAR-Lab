@@ -1,8 +1,7 @@
 """The interactive session: scrollback feed, live sub-agent panel, input line, status bar.
 
-Like Claude Code, finished items (messages, order results, questions) are printed into the
-terminal's own scrollback; only the live area at the bottom is redrawn. The interface never
-runs the project itself: it reads the ledger and writes user events, so it can be closed and
+The interactive screen lays out the transcript, live work orders and editor separately.
+The interface never runs the project itself: it reads the ledger and writes user events, so it can be closed and
 reopened at any time while ``tarlab run`` keeps working in the background.
 """
 
@@ -24,25 +23,38 @@ from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.history import FileHistory, History, InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+from prompt_toolkit.layout import ConditionalContainer, HSplit, Window
+from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+from prompt_toolkit.layout.dimension import Dimension
+from prompt_toolkit.layout.processors import BeforeInput
 from prompt_toolkit.patch_stdout import patch_stdout
-from prompt_toolkit.shortcuts import choice, prompt
+from prompt_toolkit.search import stop_search
+from prompt_toolkit.shortcuts import choice
 from prompt_toolkit.styles import Style
-from rich.console import Console, RenderableType
+from rich.console import Console, Group, RenderableType
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
 from tar_lab.i18n import Terms, language, set_language, tr
-from tar_lab.orchestration.lab import OVERRIDE, OVERRIDE_EN, OWN, OWN_EN, Lab
+from tar_lab.orchestration.lab import Lab
 
 from . import render
+from .answers import Answers
+from .clipboard import copy_text
+from .keyboard import CANCEL_KEYS, CTRL_ENTER, SHIFT_ENTER, bind_editing, chat_keyboard
+from .selection import SelectableLayout, Selection
 from .state import ProjectState, ProjectView
 from .system import GpuInfo, gpu_info, runner_pids, start_background
+from .transcript import Transcript
 
 STYLE = Style.from_dict({
     "accent": "ansicyan", "role": "bold", "dim": "#8a8a8a", "ok": "ansigreen",
     "warn": "ansiyellow", "fail": "ansired", "rule": "#4e4e4e",
+    "answer-edge": "#408d90", "answer-label": "bold #55ced0",
+    "answer-active": "bold bg:#164e55 #deffff", "answer-action": "#9ec6cb",
+    "drag-selection": "noreverse bg:#b0e6e5 #102a32",
     "bottom-toolbar": "noreverse bg:default", "bottom-toolbar.text": "",
 })
 
@@ -53,8 +65,8 @@ COMMANDS = Terms({
     "/agent": ("某个子 Agent 的详情：/agent <工单号>", "one sub-agent in detail: /agent <order>"),
     "/approve": ("回答待审批的问题（Ctrl+A）", "answer a pending question (Ctrl+A)"),
     "/inbox": ("列出待你回答的问题", "list questions waiting for you"),
-    "/now": ("紧急留言，立刻叫醒主 Agent：/now <消息>",
-             "urgent message, wakes the main agent: /now <text>"),
+    "/note": ("给主 Agent 留言：/note <消息>", "leave a note: /note <text>"),
+    "/now": ("立即发送给主 Agent：/now <消息>", "send now: /now <text>"),
     "/cost": ("花费明细（按 API 标价估算）", "spend by role (API list-price estimate)"),
     "/reports": ("列出报告", "list reports"),
     "/report": ("查看报告：/report <文件名>", "show a report: /report <file>"),
@@ -123,17 +135,27 @@ class Tui:
         self._seq = 0
         self._lab: Lab | None = None
         self._print_lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._gpu: GpuInfo | None = None
         self._gpu_at = 0.0
         self._runner_alive = False
         self._last_interrupt = 0.0
+        self._transcript: Transcript | None = None
+        self._selection = Selection()
+        self._live = FormattedTextControl(self._message)
+        self.answers = Answers()
+        self._picker = FormattedTextControl(self._answer_panel, focusable=True, show_cursor=False)
+        self._editor = BufferControl(buffer=self.answers.editor,
+                                     input_processors=[BeforeInput(self.answers.prompt)])
         self.session: PromptSession[Any] = PromptSession(
-            message=self._message, bottom_toolbar=self._toolbar, style=STYLE,
+            message=self._inline_prompt, bottom_toolbar=self._toolbar, style=STYLE,
             completer=TuiCompleter(self), complete_while_typing=True,
             history=self.history or InMemoryHistory(), key_bindings=self._bindings(),
             refresh_interval=0.5, erase_when_done=True, reserve_space_for_menu=0)
+        self.session.default_buffer.on_text_changed += lambda _: self._selection.clear()
+        self.answers.editor.on_text_changed += lambda _: self._selection.clear()
 
     # ---- data ---------------------------------------------------------------------------
 
@@ -148,6 +170,11 @@ class Tui:
         return self.state.project.root
 
     def refresh(self) -> None:
+        # A key press and the background refresh can see the same new reply.
+        with self._refresh_lock:
+            self._refresh_view()
+
+    def _refresh_view(self) -> None:
         now = time.monotonic()
         if now - self._gpu_at >= GPU_SECONDS:
             self._gpu, self._gpu_at = self.gpu(), now
@@ -207,8 +234,11 @@ class Tui:
 
     def emit(self, *items: RenderableType) -> None:
         with self._print_lock:
+            if self._transcript is not None:
+                self._transcript.items.extend(items)
+                return
             for item in items:
-                self.console.print(item)
+                self.console.print(item, soft_wrap=isinstance(item, (Text, Group)))
 
     def say_flash(self, text: str, seconds: float = 4.0) -> None:
         self.flash, self._flash_until = text, time.monotonic() + seconds
@@ -225,49 +255,170 @@ class Tui:
         return FormattedText(render.panel(self.view, self.tick, self._width(), self.verbose,
                                           self.flash))
 
+    def _inline_prompt(self) -> FormattedText:
+        return FormattedText([*self._message(), ("class:accent bold", "\n› ")])
+
     def _toolbar(self) -> FormattedText:
+        if self._selection.active:
+            return FormattedText([("class:rule", "─" * self._width() + "\n"),
+                                  ("class:answer-label", self._selection_hint())])
         return FormattedText(render.toolbar(self.view, self._runner_alive, self._width()))
+
+    def _selection_hint(self) -> str:
+        return render.clip(tr("Ctrl+C 复制  ·  Esc 取消选择", "Ctrl+C copy  ·  Esc deselect"),
+                           max(1, self._width() - 4))
+
+    def _answer_panel(self) -> FormattedText:
+        size = self.session.output.get_size()
+        panel = self.answers.render(size.columns - 1, size.rows)
+        if panel and self._selection.active:
+            panel[-1] = ("class:answer-label", self._selection_hint())
+        return panel
+
+    def _scroll(self, rows: int) -> None:
+        self._selection.clear()
+        if self.answers.qid:
+            self.answers.offset -= rows
+        elif self._transcript is not None:
+            self._transcript.scroll(rows)
 
     # ---- keys ---------------------------------------------------------------------------
 
     def _bindings(self) -> KeyBindings:
         kb = KeyBindings()
-        has_menu = Condition(lambda: get_app().current_buffer.complete_state is not None)
+        answering = Condition(lambda: bool(self.answers.qid))
+        picking = answering & Condition(lambda: not self.answers.editing)
 
-        @kb.add("escape", filter=has_menu, eager=True)
-        def _close_menu(event: KeyPressEvent) -> None:
-            event.current_buffer.cancel_completion()
-
-        @kb.add("escape", filter=~has_menu, eager=True)
-        def _urgent(event: KeyPressEvent) -> None:
-            text = event.current_buffer.text.strip()
-            if text:
-                event.app.exit(result=("urgent", text))
+        def paste_failed() -> None:
+            message = tr("剪贴板无可用文本，可用 Ctrl+Shift+V 从终端粘贴",
+                         "No clipboard text available. Try Ctrl+Shift+V in the terminal.")
+            if self.answers.editing:
+                self.answers.error = message
             else:
-                self.say_flash(tr("先输入消息，再按 Esc 紧急发送（立刻叫醒主 Agent）",
-                                   "Type a message first; Esc sends it urgently"))
+                self.say_flash(message)
 
-        @kb.add("c-a")
+        bind_editing(kb, paste_failed)
+
+        @kb.add("c-c", filter=answering)
+        def _dismiss(event: KeyPressEvent) -> None:
+            self._close_answers()
+
+        @kb.add("c-c", filter=Condition(lambda: self._selection.active), eager=True)
+        def _copy(event: KeyPressEvent) -> None:
+            text = self._selection.text()
+            self._selection.clear()
+            self._last_interrupt = 0.0
+            if text.strip():
+                message = (tr("已复制到剪贴板", "Copied to clipboard") if copy_text(text) else
+                           tr("剪贴板不可用，请按住 Shift 拖选后用终端复制",
+                              "Clipboard unavailable. Shift-drag and use terminal copy."))
+                if self.answers.qid:
+                    self.answers.error = message
+                else:
+                    self.say_flash(message, 2)
+
+        @kb.add("up", filter=picking)
+        @kb.add("down", filter=picking)
+        def _move(event: KeyPressEvent) -> None:
+            self._selection.clear()
+            delta = 1 if event.key_sequence[-1].key == "down" else -1
+            self.answers.move(self.answers.index + delta)
+
+        def _number(event: KeyPressEvent) -> None:
+            self._selection.clear()
+            i = int(event.data) - 1
+            if i < len(self.answers.choices):
+                self.answers.move(i)
+
+        for digit in "123456789":
+            kb.add(digit, filter=picking)(_number)
+
+        @kb.add("tab", filter=picking)
+        @kb.add("s-tab", filter=picking)
+        @kb.add("left", filter=picking)
+        @kb.add("right", filter=picking)
+        def _switch(event: KeyPressEvent) -> None:
+            ids = list(self.answers.questions)
+            if len(ids) > 1:
+                delta = -1 if event.key_sequence[-1].key in ("left", "s-tab") else 1
+                self._select_question(ids[(ids.index(self.answers.qid) + delta) % len(ids)])
+
+        @kb.add("escape", eager=True)
+        def _cancel(event: KeyPressEvent) -> None:
+            if self._selection.frame is not None:
+                self._selection.clear()
+                return
+            if self.answers.qid:
+                if self.answers.editing:
+                    self.answers.editing = False
+                    self.answers.error = ""
+                    self.session.layout.focus(self._picker)
+                else:
+                    self._close_answers()
+                return
+            buffer = event.current_buffer
+            if buffer.complete_state is not None:
+                buffer.cancel_completion()
+            elif event.app.layout.is_searching:
+                stop_search()
+            elif buffer.selection_state is not None:
+                buffer.exit_selection()
+
+        scrollable = answering | Condition(lambda: self._transcript is not None)
+
+        @kb.add("pageup", filter=scrollable)
+        @kb.add("pagedown", filter=scrollable)
+        def _scroll_history(event: KeyPressEvent) -> None:
+            if self.answers.qid:
+                page = self.answers.page
+                self._scroll(page if event.key_sequence[-1].key == "pageup" else -page)
+                return
+            assert self._transcript is not None
+            rows = max(1, self._transcript.page_height - 1)
+            self._scroll(rows if event.key_sequence[-1].key == "pageup" else -rows)
+
+        @kb.add("c-a", save_before=lambda _: False)
         def _approve(event: KeyPressEvent) -> None:
-            event.app.exit(result=("command", "/approve"))
+            if self.answers.qid:
+                self._close_answers()
+            else:
+                self.cmd_approve("")
 
-        @kb.add("c-o")
+        @kb.add("c-o", filter=~answering)
         def _toggle(event: KeyPressEvent) -> None:
+            self._selection.clear()
             self.verbose = not self.verbose
 
-        @kb.add("c-j")
+        @kb.add("c-j", filter=~picking)
         def _newline(event: KeyPressEvent) -> None:
             event.current_buffer.insert_text("\n")
 
-        @kb.add("enter")
+        @kb.add("enter", eager=True)
         def _enter(event: KeyPressEvent) -> None:
-            b = event.current_buffer
-            if b.complete_state and b.complete_state.current_completion:
-                b.apply_completion(b.complete_state.current_completion)
+            if self._selection.active:
+                self._selection.clear()
                 return
-            if b.document.text_before_cursor.endswith("\\"):
-                b.delete_before_cursor()
+            b = event.current_buffer
+            key = event.key_sequence[-1].data
+            if self.answers.qid:
+                if key in SHIFT_ENTER:
+                    if self.answers.editing:
+                        self.answers.editor.insert_text("\n")
+                elif key not in CTRL_ENTER:
+                    self._answer()
+                return
+            if key in SHIFT_ENTER:
                 b.insert_text("\n")
+                return
+            if key in CTRL_ENTER:
+                if b.text.strip():
+                    b.append_to_history()
+                    event.app.exit(result=("note", b.text.strip()))
+                return
+            cmd, _, arg = b.text.strip().partition(" ")
+            if cmd == "/approve":
+                b.reset(append_to_history=True)
+                self.cmd_approve(arg.strip())
                 return
             b.validate_and_handle()
 
@@ -281,10 +432,16 @@ class Tui:
         t.append("TAR-Lab", style="bold cyan")
         t.append(f"  {view.title if view else self.root.name}\n", style="bold")
         t.append(f"{self.root}\n", style="grey62")
-        t.append(tr("直接输入和主 Agent 对话 · / 命令 · @ 引用文件 · Esc 紧急发送 · "
-                    "Ctrl+A 审批 · Ctrl+O 展开子 Agent · Ctrl+J 换行",
-                    "Type to talk to the main agent · / commands · @ files · Esc urgent · "
-                    "Ctrl+A approve · Ctrl+O sub-agents · Ctrl+J newline"), style="grey62")
+        t.append(tr("Enter 立即发送 · Ctrl+Enter 留言 · Shift+Enter 换行 · "
+                    "/ 命令 · @ 文件 · Ctrl+A 审批 · Ctrl+O 子 Agent · 拖选后 Ctrl+C 复制",
+                    "Enter send now · Ctrl+Enter leave a note · Shift+Enter newline · "
+                    "/ commands · @ files · Ctrl+A approve · Ctrl+O sub-agents · drag then Ctrl+C to copy"),
+                 style="grey62")
+        vte = os.environ.get("VTE_VERSION", "")
+        if vte.isdecimal() and int(vte) < 7700:
+            t.append(tr("\n此终端会把组合回车当作 Enter。用 /note 消息 留言，用 Ctrl+J 换行。",
+                        "\nThis terminal sends plain Enter for modified Enter. "
+                        "Use /note to leave a note and Ctrl+J for a newline."), style="yellow")
         return Panel(t, border_style="cyan", expand=False)
 
     def start(self) -> None:
@@ -310,6 +467,36 @@ class Tui:
             self._thread.join()
 
     def run(self, patch: bool = True) -> int:
+        app = self.session.app
+        layout = self.session.layout
+        answering = Condition(lambda: bool(self.answers.qid))
+        chat = layout.container
+        if patch:
+            self._transcript = Transcript()
+            app.full_screen = app.renderer.full_screen = True
+            self.session.message = FormattedText([("class:accent bold", "› ")])
+            self.session.mouse_support = True
+            chat = HSplit([
+                Window(self._live, wrap_lines=False,
+                       dont_extend_height=True,
+                       height=lambda: Dimension(max=max(1, app.output.get_size().rows // 2))),
+                chat,
+            ])
+        controls = HSplit([
+            ConditionalContainer(chat, filter=~answering),
+            ConditionalContainer(Window(self._picker, dont_extend_height=True), filter=answering),
+            ConditionalContainer(Window(self._editor, wrap_lines=True, dont_extend_height=True,
+                                        height=Dimension(min=1, max=4)),
+                                 filter=Condition(lambda: self.answers.editing)),
+        ])
+        if self._transcript is not None:
+            layout.container = SelectableLayout([
+                Window(self._transcript, height=lambda: Dimension(
+                    preferred=1 if answering() else app.output.get_size().rows)),
+                controls,
+            ], self._selection, (self._transcript, self._live), self._picker, self._scroll)
+        else:
+            layout.container = controls
         self.start()
         try:
             if patch:
@@ -319,6 +506,10 @@ class Tui:
                 self._loop()
         finally:
             self.close()
+            if self._transcript is not None:
+                items = self._transcript.items
+                self._transcript = None
+                self.emit(*items)
         alive = bool(self.runners(self.root))
         self.console.print(Text(tr("已退出界面。", "Left the interface. ") + (
             tr("项目在后台继续运行，随时用 tarlab 重新打开。",
@@ -329,7 +520,8 @@ class Tui:
     def _loop(self) -> None:
         while True:
             try:
-                result = self.session.prompt()
+                with chat_keyboard(self.session.output):
+                    result = self.session.prompt()
             except KeyboardInterrupt:
                 if time.monotonic() - self._last_interrupt < 2.0:
                     return
@@ -341,8 +533,8 @@ class Tui:
                 return
             if isinstance(result, tuple):
                 kind, text = result
-                if kind == "urgent":
-                    self.send(text, now=True)
+                if kind == "note":
+                    self.send(text, now=False)
                     continue
                 result = text
             if not self.handle(str(result)):
@@ -356,8 +548,7 @@ class Tui:
         if not text:
             return True
         if not text.startswith("/"):
-            urgent = text.endswith("!") and not text.endswith("\\!")
-            self.send(text[:-1].rstrip() if urgent else text, now=urgent)
+            self.send(text, now=True)
             return True
         cmd, _, arg = text.partition(" ")
         arg = arg.strip()
@@ -384,22 +575,20 @@ class Tui:
             note = tr("已记录。后台未运行，用 /run 启动后主 Agent 才会处理。",
                       "Recorded. The runner is stopped; start it with /run to get an answer.")
         elif now:
-            note = tr("已紧急发送，正在叫醒主 Agent；当前工单继续运行，由它决定是否停下。",
-                      "Sent urgently; the main agent is being woken and decides whether to "
-                      "stop the running orders.")
+            note = tr("已发送，正在唤醒主 Agent。", "Sent. Waking the main agent.")
         elif busy:
-            note = tr("已发送，主 Agent 会在当前工单完成后读到。急的话用 Esc 或在末尾加 ! 紧急发送。",
-                      "Sent; the main agent reads it when an order ends. For urgent ones use "
-                      "Esc or end with !.")
+            note = tr("已留言，主 Agent 会在下一次决策时读到。",
+                      "Note queued for the main agent's next decision.")
         else:
-            note = tr("已发送，主 Agent 马上会读到。", "Sent; the main agent reads it now.")
+            note = tr("已留言。", "Note queued.")
         self.emit(render._sub(note))
 
     def _choose(self, message: str, options: list[tuple[str, str]],
                 default: str | None = None) -> str | None:
         try:
-            return choice(message=message, options=options, default=default, style=STYLE)
-        except KeyboardInterrupt:
+            return choice(message=message, options=options, default=default, style=STYLE,
+                          key_bindings=CANCEL_KEYS)
+        except (KeyboardInterrupt, EOFError):
             return None
 
     def cmd_help(self, _: str) -> None:
@@ -409,13 +598,20 @@ class Tui:
         for name, meta in COMMANDS.items():
             t.add_row(name, meta)
         for key, meta in (
-                ("Enter", tr("发送（主 Agent 在当前工单完成后读到）",
-                             "send (read when the current order ends)")),
-                (tr("Esc / 末尾加 !", "Esc / end with !"),
-                 tr("紧急发送，立刻叫醒主 Agent", "send urgently, wakes the main agent")),
-                ("Ctrl+A", tr("回答待审批的问题", "answer a pending question")),
+                ("Enter", tr("立即发送，唤醒主 Agent", "send now and wake the main agent")),
+                ("Ctrl+V", tr("粘贴到光标处，不发送", "paste at the cursor without sending")),
+                ("Ctrl+Z", tr("撤销编辑", "undo edit")),
+                ("Ctrl+Shift+Z / Ctrl+Y", tr("重做编辑", "redo edit")),
+                ("Esc", tr("取消操作或关闭菜单", "cancel or close a menu")),
+                ("Ctrl+Enter / /note", tr("留言，等主 Agent 下次决策时处理",
+                                          "leave a note for the next decision")),
+                ("Shift+Enter / Ctrl+J", tr("在输入框内换行", "insert a newline")),
+                ("PgUp / PgDn", tr("翻阅聊天记录", "scroll chat history")),
+                (tr("拖选 + Ctrl+C", "Drag + Ctrl+C"),
+                 tr("复制选中文字，Esc 取消选择", "copy selection, Esc deselects")),
+                ("Ctrl+A", tr("在聊天中回答，Tab 切题，Esc 收起",
+                              "answer inline, Tab switches questions, Esc closes")),
                 ("Ctrl+O", tr("展开/收起子 Agent 最近步骤", "show/hide sub-agents' recent steps")),
-                (tr("Ctrl+J 或 \\ + Enter", "Ctrl+J or \\ + Enter"), tr("换行", "new line")),
                 (tr("@路径", "@path"), tr("引用工作区里的文件", "refer to a workspace file")),
                 ("↑ / ↓", tr("历史输入", "input history")),
                 (tr("Ctrl+C 两次 / Ctrl+D", "Ctrl+C twice / Ctrl+D"), tr("退出界面", "leave"))):
@@ -462,43 +658,60 @@ class Tui:
         assert self.view is not None
         questions = self.view.questions
         if not questions:
-            self.emit(Text(tr("没有待你回答的问题。", "No questions waiting."), style="grey62"))
+            self.say_flash(tr("没有待你回答的问题。", "No questions waiting."))
             return
-        qid = arg or next(iter(questions))
-        if not arg and len(questions) > 1:
-            qid = self._choose(tr("回答哪个问题？", "Answer which question?"), [(q, f"{q}  {render.clip(str(p['text']), 60)}")
-                                              for q, p in questions.items()]) or ""
-        if qid not in questions:
-            raise KeyError(tr(f"没有待回答的问题 {qid}", f"no open question {qid}"))
-        q = questions[qid]
-        options = [(o, o) for o in q.get("options", [])]
-        options += [("\0custom", tr("自己输入回答…", "Type my own answer…")),
-                    ("\0discuss", tr("先和主 Agent 讨论（暂不回答）", "Discuss first (answer later)")),
-                    ("\0cancel", tr("取消", "Cancel"))]
-        picked = self._choose(f"{qid} · {q['text']}", options)
-        if picked in (None, "\0cancel"):
+        if arg and arg not in questions:
+            self.say_flash(tr(f"没有待回答的问题 {arg}", f"No open question {arg}"))
             return
-        if picked == "\0discuss":
-            self.emit(render._sub(tr("直接输入你的问题或意见发给主 Agent；审批会一直等你回答。",
-                                     "Type your question or view for the main agent; the "
-                                     "approval waits for your answer.")))
+        if self.session.layout.is_searching:
+            stop_search()
+        self.session.default_buffer.cancel_completion()
+        self.answers.questions = questions
+        self._select_question(arg or next(iter(questions)))
+
+    def _select_question(self, qid: str) -> None:
+        self._selection.clear()
+        self.answers.select(qid)
+        if self._transcript is not None:
+            self._transcript.open_question = qid
+        self.session.layout.focus(self._picker if qid else self.session.default_buffer)
+
+    def _close_answers(self) -> None:
+        self._select_question("")
+        self.answers.questions = {}
+
+    def _answer(self) -> None:
+        panel = self.answers
+        qid, choice = panel.qid, panel.choice
+        if not panel.editing and choice.action != "reply":
+            panel.editing = True
+            panel.editor.reset()
+            self.session.layout.focus(self._editor)
             return
-        own = picked in (OWN, OWN_EN)
-        if picked == "\0custom" or own or picked in (OVERRIDE, OVERRIDE_EN):
-            ask = (tr("你自己的方案 › ", "Your own › ") if own else
-                   tr("你的回答 › ", "Your answer › ") if picked == "\0custom" else
-                   tr("不采纳的理由 › ", "Why not adopt › "))
-            try:
-                text = prompt(ask, style=STYLE).strip()
-            except (KeyboardInterrupt, EOFError):
-                return
-            if not text:
-                return
-            picked = text
+        text = panel.editor.text.strip() if panel.editing else choice.label
+        if not text:
+            panel.error = tr("请先输入内容", "Enter some text first")
+            return
         try:
-            self.lab.reply(qid, picked, own=own)
-        except ValueError as exc:
-            self.emit(render._sub(str(exc), "yellow"))
+            self.refresh()
+            if self.view is None or self.view.questions.get(qid) != panel.questions[qid]:
+                raise KeyError(qid)
+            if choice.action == "discuss":
+                self.lab.say(f"[{qid}] {text}", now=True)
+            else:
+                self.lab.reply(qid, choice.prefix + text, own=choice.action == "own")
+        except KeyError:
+            self._close_answers()
+            self.say_flash(tr("问题已更新或关闭，未提交。", "Question changed or closed. Nothing sent."))
+            return
+        except (ValueError, OSError, RuntimeError) as exc:
+            panel.error = str(exc)
+            return
+        self._close_answers()
+        self.refresh()
+
+    def cmd_note(self, arg: str) -> None:
+        self.send(arg, now=False)
 
     def cmd_now(self, arg: str) -> None:
         self.send(arg, now=True)
@@ -583,4 +796,7 @@ class Tui:
         self.emit(render._sub(tr("界面语言：中文", "Interface language: English")))
 
     def cmd_clear(self, _: str) -> None:
-        self.console.clear()
+        if self._transcript is not None:
+            self._transcript.clear()
+        else:
+            self.console.clear()
